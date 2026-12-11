@@ -504,7 +504,7 @@ class Tree {
   }
 
   // returns true if the tree or its children has a reply or like for the user with public key pk; and notification flags are set for such events
-  // only new controls whether replies/likes recieved are ignored if the user has already 
+  // only new controls whether replies/likes received are ignored if the user has already 
   bool treeSelectorotificationsFor(Set<String> pubkeys, [bool onlyNew = false]) {
     bool hasReaction  = false;
     bool childMatches = false;

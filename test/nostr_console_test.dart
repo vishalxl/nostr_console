@@ -126,6 +126,33 @@ void main() async {
     await server.close(force: true);
   });
 
+  test('getParent_ignores_self_reference', () {
+    final EventData data = EventData(
+        'self_id', 'pubkey', 1752181331, 1, 'content',
+        <List<String>>[<String>['self_id']], <String>[], <Contact>[],
+        <List<String>>[<String>['e', 'self_id']], <String>{});
+    expect(data.getParent(<String, Tree>{}), '');
+  });
+
+  test('getTopTree_terminates_on_cyclic_parents', () async {
+    final EventData dataA = EventData(
+        'event_A', 'pubkey', 1752181331, 1, 'A',
+        <List<String>>[<String>['event_B']], <String>[], <Contact>[],
+        <List<String>>[<String>['e', 'event_B']], <String>{});
+    final EventData dataB = EventData(
+        'event_B', 'pubkey', 1752181332, 1, 'B',
+        <List<String>>[<String>['event_A']], <String>[], <Contact>[],
+        <List<String>>[<String>['e', 'event_A']], <String>{});
+    final Tree treeA = Tree.withoutStore(Event('EVENT', 'event_A', dataA, <String>[''], ''), <Tree>[]);
+    final Tree treeB = Tree.withoutStore(Event('EVENT', 'event_B', dataB, <String>[''], ''), <Tree>[]);
+    final Store store = Store(<Tree>[treeA], <String, Tree>{'event_A': treeA, 'event_B': treeB},
+        <String>[], <Channel>[], <Channel>[], <DirectMessageRoom>[], <String>{});
+
+    final Tree top = await Future<Tree>.sync(() => store.getTopTree(treeA))
+        .timeout(const Duration(seconds: 2));
+    expect(top.event.eventData.id, anyOf('event_A', 'event_B'));
+  });
+
   test('printEventNode', () {
     Store  store     = exampleStore;
     Tree  tree       = exampleTree;

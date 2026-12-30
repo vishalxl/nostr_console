@@ -145,6 +145,7 @@ class EventData {
       String rootId = "", replyId = "";
       for( int i = 0; i < eTags.length; i++) {
         String eventId = eTags[i][0];
+        if( eventId == id) continue; // ignore self-referencing e tags
         if( eTags[i].length >= 4) {
           if( eTags[i][3].toLowerCase() == "root") {
             numRoot++;
@@ -186,6 +187,7 @@ class EventData {
       for( int i = tags.length - 1; i >= 0; i--) {
         if( tags[i][0] == "e") {
           String eventId = tags[i][1];
+          if( eventId == id) continue; // ignore self-referencing e tags
       
           // ignore this e tag if its mentioned in the body of the event
           String placeholder = nip08PlaceHolders.length > i? nip08PlaceHolders[i]: "INVALIDPLACEHOLDER_SHOULDNOTEXIST";

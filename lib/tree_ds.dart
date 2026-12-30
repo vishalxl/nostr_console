@@ -2623,14 +2623,17 @@ class Store {
   }
 
   // for any tree node, returns its top most parent
+  // Guards against self-references and cycles caused by malformed e tags or
+  // dummy-parent replacement, which otherwise cause an infinite loop here.
   Tree getTopTree(Tree tree) {
-    while( true) {
-      Tree? parent =  allChildEventsMap[ tree.event.eventData.getParent(allChildEventsMap)];
-      if( parent != null) {
-        tree = parent;
-      } else {
-        break;
-      }
+    const int maxDepth = 100;
+    final Set<String> visited = <String>{tree.event.eventData.id};
+    for (int depth = 0; depth < maxDepth; depth++) {
+      final String parentId = tree.event.eventData.getParent(allChildEventsMap);
+      if (parentId.isEmpty || !visited.add(parentId)) break;
+      final Tree? parent = allChildEventsMap[parentId];
+      if (parent == null || identical(parent, tree)) break;
+      tree = parent;
     }
     return tree;
   }

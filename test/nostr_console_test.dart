@@ -1,10 +1,13 @@
+import 'dart:convert';
 import 'dart:io';
+import 'dart:isolate';
 import 'package:nostr_console/event_ds.dart';
 import 'package:nostr_console/settings.dart';
 import 'package:nostr_console/utils.dart';
 import 'package:test/test.dart';
 import 'package:nostr_console/tree_ds.dart';
 import 'package:nostr_console/relays.dart';
+import 'package:nostr_console/relay_isolate.dart';
 
 
 EventData exampleEdata = EventData("id1", "pubkey",  1752181331, 1, "content", [], [], [], [[]], {});
@@ -22,7 +25,10 @@ Tree  exampleTree  = Tree.withoutStore(exampleEvent, []);
 
 
 void main() async {
-  relays = Relays({}, {}, {});
+  relays.reset();
+  tearDownAll(() async {
+    await relays.shutdown();
+  });
   gListRelayUrls = {};
   //gDebug = 1;
   
@@ -31,6 +37,93 @@ void main() async {
     String req = '["REQ","latest_live_all",{"limit":40000,"kinds":[0,1,3,4,5,6,7,40,41,42,104,140,141,142],"since":${getTimeSecondsAgo(gSecsLatestLive).toString()}}]';
     sendRequest({"wss://invalidurl1234123134.com"}, req);
 
+  });
+
+  test('relay_isolate_receives_event_from_local_relay', () async {
+    final HttpServer server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    server.listen((HttpRequest request) async {
+      final WebSocket socket = await WebSocketTransformer.upgrade(request);
+      socket.listen((dynamic data) {
+        if (data is String && data.startsWith('["REQ"')) {
+          socket.add('["EVENT","sub",{"id":"isolate_test_event","kind":1,"pubkey":"aa","created_at":1,"tags":[],"content":"hello","sig":"bb"}]');
+        }
+      });
+    });
+
+    final ReceivePort donePort = ReceivePort();
+    final List<String> received = <String>[];
+    final RelayIsolate isolate = RelayIsolate(
+      onEvent: (String relayUrl, String rawJson) {
+        received.add(rawJson);
+        donePort.sendPort.send('event');
+      },
+    );
+    await isolate.start();
+    isolate.send('ws://127.0.0.1:${server.port}', '["REQ","sub",{}]');
+
+    await donePort.first.timeout(const Duration(seconds: 5));
+    expect(received.length, 1);
+    expect(received.first, contains('isolate_test_event'));
+
+    await isolate.shutdown();
+    donePort.close();
+    await server.close(force: true);
+  });
+
+  test('relay_isolate_forwards_eose', () async {
+    final HttpServer server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    server.listen((HttpRequest request) async {
+      final WebSocket socket = await WebSocketTransformer.upgrade(request);
+      socket.listen((dynamic data) {
+        if (data is String && data.startsWith('["REQ"')) {
+          socket.add('["EOSE","sub_eose"]');
+        }
+      }, onDone: () => socket.close());
+    });
+
+    final ReceivePort donePort = ReceivePort();
+    final List<String> eoseSubs = <String>[];
+    final RelayIsolate isolate = RelayIsolate(
+      onEvent: (String relayUrl, String rawJson) {},
+      onEose: (String relayUrl, String subscriptionId) {
+        eoseSubs.add('$relayUrl|$subscriptionId');
+        donePort.sendPort.send('eose');
+      },
+    );
+    await isolate.start();
+    isolate.send('ws://127.0.0.1:${server.port}',
+        '["REQ","sub_eose",{"kinds":[0],"limit":1}]');
+
+    await donePort.first.timeout(const Duration(seconds: 5));
+    expect(eoseSubs.length, 1);
+    expect(eoseSubs.first, contains('sub_eose'));
+
+    await isolate.shutdown();
+    donePort.close();
+    await server.close(force: true);
+  });
+
+  test('waitForEosePhase_completes_on_eose', () async {
+    final HttpServer server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    server.listen((HttpRequest request) async {
+      final WebSocket socket = await WebSocketTransformer.upgrade(request);
+      socket.listen((dynamic data) {
+        if (data is String && data.startsWith('["REQ"')) {
+          final List<dynamic> frame = jsonDecode(data) as List<dynamic>;
+          socket.add(jsonEncode(['EOSE', frame[1]]));
+        }
+      }, onDone: () => socket.close());
+    });
+
+    final String url = 'ws://127.0.0.1:${server.port}';
+    relays.beginEosePhase();
+    sendRequest({url}, '["REQ","phase_test",{"kinds":[0],"limit":1}]');
+    final Stopwatch sw = Stopwatch()..start();
+    await waitForEosePhase(const Duration(seconds: 5), relayUrls: {url});
+    sw.stop();
+    expect(sw.elapsedMilliseconds, lessThan(4000));
+    relays.reset();
+    await server.close(force: true);
   });
 
   test('printEventNode', () {

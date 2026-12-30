@@ -49,7 +49,10 @@ const int gLimitPerSubscription     = 20000;
 // applicable only for notifications and not for search results. Search results set a flag in EventData and don't use this variable
 const int gDontHighlightEventsOlderThan = 10;
 
-int gDefaultNumWaitSeconds = 120; // is used in main()
+int gDefaultNumWaitSeconds = 5000; // fallback wait (ms) for --request mode
+const int gDefaultStartupEoseWaitSeconds = 6; // max wait for EOSE during startup phases
+const int gMaxAuthorsInProfileRequest = 100; // smaller batches for kind 0/3 metadata
+const int gProfileRequestLimit = 2000; // per-batch limit for kind 0/3 metadata
 const int gMaxAuthorsInOneRequest = 300; // number of author requests to send in one request
 const int gMaxPtagsToGet          = 200; // maximum number of p tags that are taken from the comments of feed ( the top most, most frequent)
 
@@ -60,6 +63,7 @@ int gHoursDefaultPrint      = 6; // print latest given hours only
 int numFileEvents = 0, numFilePosts = 0, numUserPosts = 0, numFeedPosts = 0, numOtherPosts = 0;
 
 
+// Historical relay sets, kept for reference.
 Set<String> aug18_2025 = {
 "wss://relay.damus.io",
 "wss://nostr-pub.wellorder.net",
@@ -69,18 +73,29 @@ Set<String> aug18_2025 = {
 "wss://nostr.mom"
 };
 
-// edited on 29 sept 2024 	
-String defaultServerUrl       = "wss://relay.damus.io";
-
-Set<String> orignalUrls = { defaultServerUrl,
+Set<String> orignalUrls = {
+                              "wss://relay.damus.io",
                               "wss://nostr.wine",
                               "wss://relay.nostr.info",
                               "wss://nos.lol",
                               "wss://relay.nostr.band"
                               };
 
+// Relays verified reachable and serving events on 30 Dec 2026.
+// The older defaults above are mostly dead/blocked now (503, 403, expired
+// TLS certificates, timeouts), which is why almost no events arrived.
+Set<String> workingRelays = {
+  "wss://nos.lol",
+  "wss://relay.snort.social",
+  "wss://relay.primal.net",
+  "wss://nostr.hifish.org",
+  "wss://nostr.mom",
+  "wss://relay.damus.io"
+};
 
-Set<String> gListRelayUrls =  orignalUrls ; // aug18_2025;
+String defaultServerUrl       = "wss://nos.lol";
+
+Set<String> gListRelayUrls =  workingRelays;
 
 // well known disposable test private key
 const String gDefaultPublicKey  = "";
@@ -337,9 +352,10 @@ usage: $exename [OPTIONS]
       -g, --location <location>     The given value is added as a 'location' tag with every kind 1 post made. g in shortcut
                                     standing for geographic location.
       -h, --help                    Print help/usage message and exit. 
-      -v, --version                 Print version and exit.
+      -v, --version                 Print version and exit. 
+      --startup-wait <secs>        Max seconds to wait for relay EOSE per startup phase (default $gDefaultStartupEoseWaitSeconds).
 
-  UI Options                                  
+  UI Options
       -a, --align  <left>           When "left" is given as option to this argument, then the text is aligned to left. By 
                                     default the posts or text is aligned to the center of the terminal.
       -w, --width  <width as num>   This specifies how wide you want the text to be, in number of columns. Default is $gDefaultTextWidth. 

@@ -1924,6 +1924,7 @@ Future<void> mainMenuUi(Store node) async {
           }
           relays.printInfo();
           print("");
+          await relays.shutdown();
           exit(0);
       } // end menu switch
     } // end while
@@ -1935,6 +1936,7 @@ Future<void> programExit([String message= ""]) async {
       await gStore?.writeEventsToFile(gEventsFilename);
     }
   print("In programexit");
+    await relays.shutdown();
     exit(0);
 }
 

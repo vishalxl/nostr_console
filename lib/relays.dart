@@ -1,330 +1,375 @@
-import 'dart:io';
+import 'dart:convert';
+
 import 'package:format/format.dart';
 
-import 'dart:convert';
 import 'package:nostr_console/event_ds.dart';
+import 'package:nostr_console/relay_isolate.dart';
 import 'package:nostr_console/settings.dart';
 import 'package:nostr_console/utils.dart';
-import 'package:web_socket_channel/io.dart';
-import 'package:web_socket_channel/src/exception.dart';
 
-class Relay { 
-  String             url;
-  IOWebSocketChannel socket;
-  Set<String>       users;         // is used so that duplicate requests aren't sent for same user for this same relay; unused for now
-  int                numReceived;
-  int                numRequestsSent;
-  Relay(this.url, this.socket, this.users, this.numReceived, this.numRequestsSent);
+/// Connection information kept on the main isolate. The actual
+/// IOWebSocketChannel lives in the relay isolate (see relay_isolate.dart).
+class Relay {
+  String          url;
+  Set<String>     users; // avoids duplicate requests for the same user on this relay
+  int             numReceived;
+  int             numRequestsSent;
+  bool            connected;
+  String?         lastError;
 
-  void close() {
-    socket.sink.close().onError((error, stackTrace) => null);
-  }
+  Relay(this.url, this.users, this.numReceived, this.numRequestsSent,
+      [this.connected = false, this.lastError]);
 
-  void printInfo()   { 
-    print(  '{url:45s}   {numReceived: 6d}   {numUsers: 14d}'.format({#url: url, #numReceived: numReceived, #numUsers: users.length})  ); //"$url ${getNumSpaces(45 - url.length)}   $numReceived                   ${users.length}");
+  void printInfo() {
+    print('{url:45s}   {numReceived: 6d}   {numUsers: 14d}'.format(
+        {#url: url, #numReceived: numReceived, #numUsers: users.length}));
   }
 }
 
 /*
- * @class Relays Contains connections to all relays. 
+ * @class Relays Contains connection info for all relays and the received events.
+ *               Socket I/O is delegated to RelayIsolate, which runs on its own
+ *               Dart isolate and hands raw EVENT messages back over a SendPort.
  */
 class Relays {
   Map<String, Relay> relays;
-  Set<Event>  rEvents = {}; // current events received. can be used by others. Is cleared after consumption
-  Set<String>  uniqueIdsRecieved = {} ; // id of events received. only for internal usage, so that duplicate events are rejected
+  Set<Event>         rEvents = {}; // current events received; cleared after consumption
+  Set<String>        uniqueIdsRecieved = {}; // ids of all events received, for dedup
+  Set<String>        phaseSubscriptions = {}; // REQ subIds sent since beginEosePhase()
+
   Relays(this.relays, this.rEvents, this.uniqueIdsRecieved);
 
-  void closeAll() {
-    relays.forEach((url, relay) {
-      relay.close();
-    });
-
-    //relays.clear();
+  /// Starts a new EOSE tracking phase before sending a batch of REQs.
+  void beginEosePhase() {
+    phaseSubscriptions.clear();
+    _eoseReceivedKeys.clear();
   }
 
-  void printInfo()  {
-    printUnderlined("Server connection info");
-    print("     Server Url                         <Num events received>   <Num users requested>");
-    for( var key in relays.keys) {
-     relays[key]?.printInfo();
+  /// Closes all relay sockets in the worker and drops connection bookkeeping
+  /// (while retaining the per-relay set of already-requested users).
+  void closeAll() {
+    final Map<String, Set<String>> requestedUsers = <String, Set<String>>{
+      for (final MapEntry<String, Relay> entry in relays.entries)
+        entry.key: Set<String>.from(entry.value.users),
+    };
+    relays.clear();
+    requestedUsers.forEach((String url, Set<String> users) {
+      relays[url] = Relay(url, users, 0, 0);
+    });
+    _warnedRelays.clear();
+    phaseSubscriptions.clear();
+    _eoseReceivedKeys.clear();
+    relayIsolate.closeAll();
+  }
+
+  /// Alias used when subscriptions are reset before starting the live feed.
+  void reset() => closeAll();
+
+  /// Stops the relay isolate and closes its ReceivePort.
+  Future<void> shutdown() => relayIsolate.shutdown();
+
+  void printInfo() {
+    printUnderlined('Server connection info');
+    print('     Server Url                         <Num events received>   <Num users requested>');
+    for (var key in relays.keys) {
+      relays[key]?.printInfo();
+    }
+    final issues = relays.values
+        .where((relay) => !relay.connected || relay.lastError != null)
+        .toList();
+    if (issues.isNotEmpty) {
+      print('\nRelay issues:');
+      for (final relay in issues) {
+        print('  ${relay.url}: ${relay.lastError ?? 'not connected'}');
+      }
     }
   }
 
   factory Relays.relay(String relayUrl) {
-    IOWebSocketChannel  fws = IOWebSocketChannel.connect(relayUrl);
-    print('In Relay.relay: connecting to relay $relayUrl');
-    Map<String,  Relay> mapRelay = {};
-    Relay relayObject = Relay( relayUrl, fws, {}, 0, 0);
-    mapRelay[relayUrl] = relayObject;
-    
-    return Relays(mapRelay, {}, {});
+    return Relays({relayUrl: Relay(relayUrl, {}, 0, 0)}, {}, {});
   }
-
 
   void getKindEvents(List<int> kind, String relayUrl, int limit, int sinceWhen) {
-    kind.toString();
-    String subscriptionId = "kind_${kind}_${relayUrl.substring(6)}";
-    String request = getKindRequest(subscriptionId, kind,  limit, sinceWhen);
-   
-    sendRequest(relayUrl, request);
+    String subscriptionId = 'kind_${kind}_${relayUrl.substring(6)}';
+    String request = getKindRequest(subscriptionId, kind, limit, sinceWhen);
+
+    _sendToRelay(relayUrl, request);
   }
-  /* 
-   * @connect Connect to given relay and get all events for the given publicKey and insert the
-   *          received events in the given List<Event>
-   */
-  void getUserEvents(String relayUrl, String publicKey, int limit, int sinceWhen) {
-    for(int i = 0; i < gBots.length; i++) { // ignore bots
-      if( publicKey == gBots[i]) {
-        return;
-      }
-    }
-
-    String subscriptionId = "single_user${relays[relayUrl]?.numRequestsSent??""}_${relayUrl.substring(6)}";
-    if( relays.containsKey(relayUrl)) {
-      Set<String>? users = relays[relayUrl]?.users;
-      if( users != null) { // get a user only if it has not already been requested
-        // following is too restrictive casuse changed sinceWhen is not considered. TODO improve it
-        bool alreadyRecevied = false;
-        for (var user in users) { 
-          if( user == publicKey) {
-            alreadyRecevied = true;
-          }
-        }
-
-        if( alreadyRecevied) {
-          return;
-        }
-    
-        users.add(publicKey);
-      }
-    }
-    
-    String request = getUserRequest(subscriptionId, publicKey, limit, sinceWhen);
-    //print("In relay: getKind events: request = $request");
-    sendRequest(relayUrl, request);
-  }    
-
-  void getMentionEvents(String relayUrl, Set<String> ids, int limit, int sinceWhen, String tagToGet) {
-    for(int i = 0; i < gBots.length; i++) { // ignore bots
-      if( ids == gBots[i]) {
-        return;
-      }
-    }
-
-    String subscriptionId = "mention${relays[relayUrl]?.numRequestsSent??""}_${relayUrl.substring(6)}";
-    
-    String request = getMentionRequest(subscriptionId, ids, limit, sinceWhen, tagToGet);
-    sendRequest(relayUrl, request);
-  }    
-
-  void getIdAndMentionEvents(String relayUrl, Set<String> ids, int limit, int idSinceWhen, int mentionSinceWhen, String tagToGet, String idType) {
-
-    String subscriptionId = "id_mention_tag${relays[relayUrl]?.numRequestsSent??""}_${relayUrl.substring(6)}";
-    String request = getIdAndMentionRequest(subscriptionId, ids, limit, idSinceWhen, mentionSinceWhen, tagToGet, idType);
-    sendRequest(relayUrl, request);
-  }    
-
-
-  /* 
-   * @connect Connect to given relay and get all events for multiple users/publicKey and insert the
-   *          received events in the given List<Event>
-   */
-  void getMultiUserEvents(String relayUrl, List<String> publicKeys, int limit, int sinceWhen, [Set<int>? kind]) {
-    Set<String> setPublicKeys = publicKeys.toSet();
-
-    if( relays.containsKey(relayUrl)) {
-      Set<String>? users = relays[relayUrl]?.users;
-      if( users != null) {
-        relays[relayUrl]?.users = users.union(setPublicKeys);
-
-      }
-    }
-
-    String subscriptionId = "multiple_user${relays[relayUrl]?.numRequestsSent??""}_${relayUrl.substring(6)}";
-    String request = getMultiUserRequest( subscriptionId, setPublicKeys, limit, sinceWhen, kind);
-    sendRequest(relayUrl, request);
-  }    
 
   /*
-   * Send the given string to the given relay. Is used to send both requests, and to send evnets. 
+   * @connect Connect to given relay and get all events for the given publicKey
    */
-  void sendRequest(String relayUrl, String request) async {
-    if(relayUrl == "" ) {
-      if( gDebug != 0) print ("Invalid or empty relay given");
+  void getUserEvents(String relayUrl, String publicKey, int limit, int sinceWhen) {
+    for (int i = 0; i < gBots.length; i++) {
+      // ignore bots
+      if (publicKey == gBots[i]) {
+        return;
+      }
+    }
+
+    String subscriptionId =
+        'single_user${relays[relayUrl]?.numRequestsSent ?? ""}_${relayUrl.substring(6)}';
+    // Register the relay before checking its user set, otherwise the very
+    // first request for a user is never recorded and gets sent repeatedly.
+    final relay =
+        relays.putIfAbsent(relayUrl, () => Relay(relayUrl, <String>{}, 0, 0));
+    // get a user only if it has not already been requested
+    // following is too restrictive cause changed sinceWhen is not considered. TODO improve it
+    if (relay.users.contains(publicKey)) {
       return;
     }
+    relay.users.add(publicKey);
 
-    if( gDebug > 0 ) print ("\nIn relay.sendRequest for relay $relayUrl");
-
-    IOWebSocketChannel?  fws;
-    if(relays.containsKey(relayUrl)) {
-      
-      fws = relays[relayUrl]?.socket;
-      relays[relayUrl]?.numRequestsSent++;
-    }
-    else {
-      if(gDebug !=0) print('connecting to $relayUrl');
-
-      try {
-          IOWebSocketChannel fws2 = IOWebSocketChannel.connect(relayUrl);
-
-        try {
-          await fws2.ready;
-        } catch (e) {
-          // handle exception here
-          //print("Error: Failed to connect to relay $relayUrl . Got exception = |${e.toString()}|");
-          return;
-        }          
-          
-          Relay newRelay = Relay(relayUrl, fws2, {}, 0, 1);
-          relays[relayUrl] = newRelay;
-          fws = fws2;
-          fws2.stream.listen(
-            (d) {
-              Event e;
-              try {
-                dynamic json = jsonDecode(d);
-                if( json.length < 3) {
-                  return;
-                }
-                newRelay.numReceived++;
-
-                String id = json[2]['id'] as String;
-                if( uniqueIdsRecieved.contains(id)) { // rEvents is often cleared, but uniqueIdsRecieved contains everything received til now
-                  return;
-                } 
-
-                e = Event.fromJson(d, relayUrl);
-
-                if( rEvents.add(e) ) {
-                  uniqueIdsRecieved.add(id);
-                } else {
-                }
-              } on FormatException {
-                return;
-              } catch(err) {
-                return;
-              }                
-            }, 
-            onError: (err) { if(gDebug > 0) printWarning("Warning: Error in creating connection to $relayUrl. Kindly check your internet connection. Or maybe only this relay is down."); },
-            onDone:  () { if( gDebug > 0) print('Info: In onDone'); }
-          );
-      } on WebSocketException {
-        print('WebSocketException exception for relay $relayUrl');
-        return;
-      } on WebSocketChannelException {
-        print('WebSocketChannelException exception for relay $relayUrl');
-        return; // is presently not used/called
-      }
-      on Exception {
-        printWarning("Invalid event\n");
-      }
-      
-      catch(err) {
-        if( gDebug >= 0) printWarning('exception generic $err for relay $relayUrl\n');
-        return;
-      }
-    }
-
-    if(gDebug > 0 ) print('in sendRequest: Connected for \n$request\n to $relayUrl\n\n');
-    fws?.sink.add(request);
-    if(gDebug > 0 ) print('in sendRequest: Now sending request: \n$request\n to $relayUrl\n\n');
+    String request = getUserRequest(subscriptionId, publicKey, limit, sinceWhen);
+    _sendToRelay(relayUrl, request);
   }
 
+  void getMentionEvents(
+      String relayUrl, Set<String> ids, int limit, int sinceWhen, String tagToGet) {
+    for (int i = 0; i < gBots.length; i++) {
+      // ignore bots
+      if (ids.contains(gBots[i])) {
+        return;
+      }
+    }
 
-  IOWebSocketChannel? getWS(String relay) {
-    return relays[relay]?.socket;
+    String subscriptionId =
+        'mention${relays[relayUrl]?.numRequestsSent ?? ""}_${relayUrl.substring(6)}';
+
+    String request = getMentionRequest(subscriptionId, ids, limit, sinceWhen, tagToGet);
+    _sendToRelay(relayUrl, request);
+  }
+
+  void getIdAndMentionEvents(String relayUrl, Set<String> ids, int limit,
+      int idSinceWhen, int mentionSinceWhen, String tagToGet, String idType) {
+    String subscriptionId =
+        'id_mention_tag${relays[relayUrl]?.numRequestsSent ?? ""}_${relayUrl.substring(6)}';
+    String request = getIdAndMentionRequest(
+        subscriptionId, ids, limit, idSinceWhen, mentionSinceWhen, tagToGet, idType);
+    _sendToRelay(relayUrl, request);
+  }
+
+  /*
+   * @connect Connect to given relay and get all events for multiple users/publicKeys
+   */
+  void getMultiUserEvents(String relayUrl, List<String> publicKeys, int limit,
+      int sinceWhen, [Set<int>? kind]) {
+    Set<String> setPublicKeys = publicKeys.toSet();
+    final relay =
+        relays.putIfAbsent(relayUrl, () => Relay(relayUrl, <String>{}, 0, 0));
+    relay.users = relay.users.union(setPublicKeys);
+
+    String subscriptionId =
+        'multiple_user${relays[relayUrl]?.numRequestsSent ?? ""}_${relayUrl.substring(6)}';
+    String request =
+        getMultiUserRequest(subscriptionId, setPublicKeys, limit, sinceWhen, kind);
+    _sendToRelay(relayUrl, request);
+  }
+
+  /// Sends a verbatim REQ/EVENT string to one relay via the worker isolate.
+  void sendRequest(String relayUrl, String request) {
+    _sendToRelay(relayUrl, request);
+  }
+
+  /// Sends a REQ or EVENT string to the worker isolate for this relay.
+  void _sendToRelay(String relayUrl, String request) {
+    if (relayUrl == '') {
+      if (gDebug != 0) print('Invalid or empty relay given');
+      return;
+    }
+    final relay =
+        relays.putIfAbsent(relayUrl, () => Relay(relayUrl, <String>{}, 0, 0));
+    relay.numRequestsSent++;
+    if (request.startsWith('["REQ"')) {
+      try {
+        final dynamic decoded = jsonDecode(request);
+        if (decoded is List && decoded.length > 1 && decoded[1] is String) {
+          phaseSubscriptions.add(decoded[1] as String);
+        }
+      } catch (_) {}
+    }
+    relayIsolate.send(relayUrl, request);
   }
 
   void printStatus() {
-    print("In Relays::printStatus. Number of relays = ${relays.length}");
+    print('In Relays::printStatus. Number of relays = ${relays.length}');
     relays.forEach((key, value) {
-      print("for relay: $key");
-      print("$value\n");
-      String? reason = value.socket.closeReason;
-      print( reason??"reason not found");
+      print('for relay: $key');
+      print('${value.url} connected=${value.connected} received=${value.numReceived}'
+          ' requests=${value.numRequestsSent}\n');
     });
   }
 }
 
+/// Called by [relayIsolate] for every EVENT frame received in the worker.
+/// Event parsing and deduplication happen here, on the main isolate.
+void _onRelayEvent(String relayUrl, String rawJson) {
+  try {
+    final Event event = Event.fromJson(rawJson, relayUrl);
+    final relay =
+        relays.relays.putIfAbsent(relayUrl, () => Relay(relayUrl, <String>{}, 0, 0));
+    relay.numReceived++;
+    if (relays.uniqueIdsRecieved.add(event.eventData.id)) {
+      relays.rEvents.add(event);
+    }
+  } catch (e) {
+    if (gDebug > 0) print('Could not create event from relay $relayUrl. $e');
+  }
+}
+
+// Avoid printing the same relay failure over and over during the session.
+final Set<String> _warnedRelays = <String>{};
+
+// Keys of the form "<relayUrl>|<subscriptionId>" for which EOSE was received.
+final Set<String> _eoseReceivedKeys = <String>{};
+
+void _onRelayEose(String relayUrl, String subscriptionId) {
+  _eoseReceivedKeys.add('$relayUrl|$subscriptionId');
+}
+
+/// Waits until every (relay, REQ subscription) pair sent in the current phase
+/// has reported EOSE ("end of stored events"), or [maxWait] elapses.
+///
+/// Relays that fail to connect or never send EOSE cannot block startup past
+/// [maxWait]. Subscriptions created after beginEosePhase() are tracked too,
+/// so callers can safely start sending before awaiting this function.
+Future<void> waitForEosePhase(Duration maxWait, {Set<String>? relayUrls}) async {
+  final Set<String> targets = relayUrls ?? gListRelayUrls;
+  final DateTime deadline = DateTime.now().add(maxWait);
+  while (DateTime.now().isBefore(deadline)) {
+    final List<String> subs = relays.phaseSubscriptions.toList();
+    if (subs.isEmpty) {
+      await Future<void>.delayed(const Duration(milliseconds: 50));
+      continue;
+    }
+    int donePairs = 0;
+    final int totalPairs = subs.length * targets.length;
+    for (final String url in targets) {
+      for (final String sub in subs) {
+        if (_eoseReceivedKeys.contains('$url|$sub')) donePairs++;
+      }
+    }
+    // Allow one flaky relay to fail without holding up startup for the full maxWait.
+    if (donePairs >= (totalPairs * 0.85).ceil()) return;
+    await Future<void>.delayed(const Duration(milliseconds: 100));
+  }
+}
+
+void _warnOnce(String relayUrl, String message) {
+  if (_warnedRelays.add(relayUrl)) {
+    printWarning('Relay $relayUrl: $message');
+  }
+}
+
+void _onRelayStatus(String relayUrl, bool connected, String? reason) {
+  final relay =
+      relays.relays.putIfAbsent(relayUrl, () => Relay(relayUrl, <String>{}, 0, 0));
+  relay.connected = connected;
+  if (connected) {
+    relay.lastError = null;
+    _warnedRelays.remove(relayUrl);
+  } else {
+    final shortReason = (reason ?? 'not connected').replaceAll('\n', ' ');
+    relay.lastError = shortReason;
+    _warnOnce(relayUrl, 'connection failed ($shortReason)');
+  }
+}
+
+void _onRelayNotice(String relayUrl, String rawFrame) {
+  final relay =
+      relays.relays.putIfAbsent(relayUrl, () => Relay(relayUrl, <String>{}, 0, 0));
+  final shortMessage = rawFrame.length > 200
+      ? '${rawFrame.substring(0, 200)}...'
+      : rawFrame;
+  relay.lastError = shortMessage;
+  _warnOnce(relayUrl, shortMessage);
+}
+
+/// The single background relay fetcher shared by all [Relays] instances.
+/// It is spawned lazily on the first request, so startup and offline runs
+/// (e.g. --request="" with a cached events file) never open an isolate.
+final RelayIsolate relayIsolate = RelayIsolate(
+  onEvent: _onRelayEvent,
+  onStatus: _onRelayStatus,
+  onNotice: _onRelayNotice,
+  onEose: _onRelayEose,
+  debugProvider: () => gDebug,
+);
+
 Relays relays = Relays({}, {}, {});
 
 void getContactFeed(Set<String> relayUrls, Set<String> setContacts, int numEventsToGet, int sinceWhen) {
-  
   List<String> contacts = setContacts.toList();
-  for( int i = 0; i < contacts.length; i += gMaxAuthorsInOneRequest) {
+  for (int i = 0; i < contacts.length; i += gMaxAuthorsInOneRequest) {
+    int upperLimit = (i + gMaxAuthorsInOneRequest) > contacts.length
+        ? (contacts.length - i)
+        : gMaxAuthorsInOneRequest;
 
-    // for last iteration change upper limit
-    int upperLimit = (i + gMaxAuthorsInOneRequest) > contacts.length? 
-                          (contacts.length - i): gMaxAuthorsInOneRequest;
-    
     List<String> groupContacts = [];
-    for( int j = 0; j < upperLimit; j++) {
+    for (int j = 0; j < upperLimit; j++) {
       groupContacts.add(contacts[i + j]);
     }
 
     for (var relayUrl in relayUrls) {
       relays.getMultiUserEvents(relayUrl, groupContacts, numEventsToGet, sinceWhen);
     }
-  
   }
-
-  // return contact list for use by caller
-  return;
 }
 
 void getUserEvents(Set<String> serverUrls, String publicKey, int numUserEvents, int sinceWhen) {
   for (var serverUrl in serverUrls) {
-      relays.getUserEvents(serverUrl, publicKey, numUserEvents, sinceWhen); 
-    }
+    relays.getUserEvents(serverUrl, publicKey, numUserEvents, sinceWhen);
+  }
 }
 
 void getMentionEvents(Set<String> serverUrls, Set<String> ids, int numUserEvents, int sinceWhen, String tagToGet) {
   for (var serverUrl in serverUrls) {
-      relays.getMentionEvents(serverUrl, ids, numUserEvents, sinceWhen, tagToGet); 
-    }
+    relays.getMentionEvents(serverUrl, ids, numUserEvents, sinceWhen, tagToGet);
+  }
 }
 
-void getIdAndMentionEvents(Set<String> serverUrls, Set<String> ids, int numUserEvents, int idSinceWhen, int mentionSinceWhen, String tagToGet, String idType) {
+void getIdAndMentionEvents(Set<String> serverUrls, Set<String> ids, int numUserEvents,
+    int idSinceWhen, int mentionSinceWhen, String tagToGet, String idType) {
   for (var serverUrl in serverUrls) {
-      relays.getIdAndMentionEvents(serverUrl, ids, numUserEvents, idSinceWhen, mentionSinceWhen, tagToGet, idType); 
-    }
+    relays.getIdAndMentionEvents(
+        serverUrl, ids, numUserEvents, idSinceWhen, mentionSinceWhen, tagToGet, idType);
+  }
 }
 
-
-getKindEvents(List<int> kind, Set<String> serverUrls, int limit, int sinceWhen) {
+void getKindEvents(List<int> kind, Set<String> serverUrls, int limit, int sinceWhen) {
   for (var serverUrl in serverUrls) {
-      relays.getKindEvents(kind, serverUrl, limit, sinceWhen); 
-    }
+    relays.getKindEvents(kind, serverUrl, limit, sinceWhen);
+  }
 }
 
-void getMultiUserEvents(Set<String> serverUrls, Set<String> setPublicKeys, int numUserEvents, int sinceWhen, [Set<int>? kind]) {
+void getMultiUserEvents(Set<String> serverUrls, Set<String> setPublicKeys,
+    int numUserEvents, int sinceWhen, [Set<int>? kind]) {
   List<String> publicKeys = setPublicKeys.toList();
-  if( gDebug > 0) print("Sending multi user request for ${publicKeys.length} users");
-  
-  for(var serverUrl in serverUrls) {
-    for( int i = 0; i < publicKeys.length; i+= gMaxAuthorsInOneRequest) {
+  if (gDebug > 0) print('Sending multi user request for ${publicKeys.length} users');
+
+  for (var serverUrl in serverUrls) {
+    for (int i = 0; i < publicKeys.length; i += gMaxAuthorsInOneRequest) {
       int getUserRequests = gMaxAuthorsInOneRequest;
-      if( publicKeys.length - i <= gMaxAuthorsInOneRequest) {
+      if (publicKeys.length - i <= gMaxAuthorsInOneRequest) {
         getUserRequests = publicKeys.length - i;
       }
       List<String> partialList = publicKeys.sublist(i, i + getUserRequests);
       relays.getMultiUserEvents(serverUrl, partialList, numUserEvents, sinceWhen, kind);
-      if( gDebug > 0) print("   Sending multi user request for $getUserRequests users");
+      if (gDebug > 0) print('   Sending multi user request for $getUserRequests users');
     }
   }
 }
 
-// send request for specific events whose id's are passed as list eventIds
+// send request for specific events whose ids are passed as list eventIds
 void sendEventsRequest(Set<String> serverUrls, Set<String> eventIds) {
-  if( eventIds.isEmpty) {
+  if (eventIds.isEmpty) {
     return;
   }
 
   String eventIdsStr = getCommaSeparatedQuotedStrs(eventIds);
 
   String getEventRequest = '["REQ","event_${eventIds.length}",{"ids":[$eventIdsStr]}]';
-  if( gDebug > 0) log.info("sending $getEventRequest");
+  if (gDebug > 0) log.info('sending $getEventRequest');
 
   for (var url in serverUrls) {
     relays.sendRequest(url, getEventRequest);
@@ -332,7 +377,7 @@ void sendEventsRequest(Set<String> serverUrls, Set<String> eventIds) {
 }
 
 void sendRequest(Set<String> serverUrls, String request) {
-  for (var url in serverUrls) { 
+  for (var url in serverUrls) {
     relays.sendRequest(url, request);
   }
 }
@@ -343,11 +388,12 @@ Set<Event> getRecievedEvents() {
 
 void clearEvents() {
   relays.rEvents.clear();
-  if( gDebug > 0) print("clearEvents(): returning");
+  if (gDebug > 0) print('clearEvents(): returning');
 }
 
 void setRelaysIntialEvents(Set<Event> eventsFromFile) {
-  for (var element in eventsFromFile) {relays.uniqueIdsRecieved.add(element.eventData.id);}
+  for (var element in eventsFromFile) {
+    relays.uniqueIdsRecieved.add(element.eventData.id);
+  }
   relays.rEvents = eventsFromFile;
 }
-

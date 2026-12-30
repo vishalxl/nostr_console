@@ -35,6 +35,7 @@ const String locationArg = "location";
 const String lnQrFlag    = "lnqr";
 const String configuredUser = "user";
 const String nosaveArg = "nosave";
+const String startupWaitArg = "startup-wait";
 
 Future<void> main(List<String> arguments) async {
     epochAppStartedAt = DateTime.now().millisecondsSinceEpoch ~/ 1000;
@@ -54,7 +55,8 @@ Future<void> main(List<String> arguments) async {
                               ..addOption(locationArg, abbr:"g")
                               ..addFlag("debug")
                               ..addFlag(lnQrFlag, abbr:"l", defaultsTo: false)
-                              ..addOption(configuredUser, abbr:"u");
+                              ..addOption(configuredUser, abbr:"u")
+                              ..addOption(startupWaitArg);
     try {
       ArgResults argResults = parser.parse(arguments);
       if( argResults[helpArg]) {
@@ -114,6 +116,13 @@ Future<void> main(List<String> arguments) async {
 
       if( argResults["debug"]) {
         gDebug = 1;
+      }
+
+      int maxStartupWaitSeconds = gDefaultStartupEoseWaitSeconds;
+      if( argResults[startupWaitArg] != null) {
+        maxStartupWaitSeconds = int.tryParse(argResults[startupWaitArg]) ?? gDefaultStartupEoseWaitSeconds;
+        if( maxStartupWaitSeconds < 1) maxStartupWaitSeconds = 1;
+        print("Going to wait up to $maxStartupWaitSeconds seconds for relay responses (EOSE).");
       }
 
       if( argResults[overWriteFlag]) {
@@ -355,45 +364,45 @@ Future<void> main(List<String> arguments) async {
       int limitPerSubscription = gLimitPerSubscription;
 
       // if more than 1000 posts have already been read from the file, then don't get too many day's events. Only for last 3 days.
+      // Note: startup waits are EOSE-driven now, so a large events file no longer shrinks the wait.
       if(numFileEvents > 1000) {
         limitSelfEvents = 4;
         limitOthersEvents = 3;
-        gDefaultNumWaitSeconds = gDefaultNumWaitSeconds ~/5;
       } else {
         printInfoForNewUser();
       }
 
       // process request string. If this is blank then the application only reads from file and does not connect to internet. 
       if( argResults[requestArg] != null) {
-        int numWaitSeconds = gDefaultNumWaitSeconds;
-
+        relays.beginEosePhase();
+        bool sentRequest = false;
         if( argResults[requestArg] != "") {
           stdout.write('Sending request ${argResults[requestArg]} and waiting for events...');
           sendRequest(gListRelayUrls, argResults[requestArg]);
+          sentRequest = true;
         } else {
-          numWaitSeconds = 0;
           gEventsFilename = ""; // so it wont write it back to keep it faster ( and since without internet no new event is there to be written )
         }
 
         if( userPublicKey!= "") {
           getIdAndMentionEvents(gListRelayUrls, {userPublicKey}, limitPerSubscription, getSecondsDaysAgo(limitSelfEvents), getSecondsDaysAgo(limitSelfEvents), "#p", "authors");
+          sentRequest = true;
         }
         
-        Future.delayed(Duration(milliseconds: numWaitSeconds), () {
-            Set<Event> receivedEvents = getRecievedEvents();
+        if( sentRequest) {
+          await waitForEosePhase(Duration(seconds: maxStartupWaitSeconds));
+        }
+        Set<Event> receivedEvents = getRecievedEvents();
+        initialEvents.addAll(receivedEvents);
 
-            initialEvents.addAll(receivedEvents);
-
-            // Create tree from all events read form file
-            Store node = getTree(initialEvents);
-            
-            clearEvents();
-            if( gDebug > 0) stdout.write("Total events all kind in created tree: ${node.count()} events\n");
-            gStore = node;
-            mainMenuUi(node);            
-        });
+        // Create tree from all events read form file
+        Store node = getTree(initialEvents);
+        clearEvents();
+        if( gDebug > 0) stdout.write("Total events all kind in created tree: ${node.count()} events\n");
+        gStore = node;
+        await mainMenuUi(node);
         return;
-      } 
+      }
 
       // the default in case no arguments are given is:
       // get a user's events with all default users events
@@ -403,117 +412,102 @@ Future<void> main(List<String> arguments) async {
       // then get the events of user-id's mentioned in p-tags of received events and the contact list
       // then display them all
 
-      // get event for user
+      // Phase 1: get the user's own posts and mentions, and wait for EOSE
+      // (end of stored events) instead of a fixed millisecond timer.
+      relays.beginEosePhase();
       if( userPublicKey!= "") {
-        //getIdAndMentionEvents(gListRelayUrls2, {userPublicKey}, limitPerSubscription, getSecondsDaysAgo(limitSelfEvents), getSecondsDaysAgo(limitSelfEvents), "#p", "authors");
         getUserEvents(gListRelayUrls, userPublicKey, limitPerSubscription, getSecondsDaysAgo(limitSelfEvents));
-        getMentionEvents(gListRelayUrls, {userPublicKey}, limitPerSubscription, getSecondsDaysAgo(limitSelfEvents), "#p");       
-
+        getMentionEvents(gListRelayUrls, {userPublicKey}, limitPerSubscription, getSecondsDaysAgo(limitSelfEvents), "#p");
       }
 
       Set<String> usersFetched = {userPublicKey};
 
       stdout.write('Waiting for user posts to come in.....');
-      Future.delayed( Duration(milliseconds: gDefaultNumWaitSeconds), () {
-        initialEvents.addAll(getRecievedEvents());
-        clearEvents();
+      await waitForEosePhase(Duration(seconds: maxStartupWaitSeconds));
+      initialEvents.addAll(getRecievedEvents());
+      clearEvents();
 
+      for (var element in initialEvents) { element.eventData.kind == 1? numUserPosts++: numUserPosts;}
+      numUserPosts -= numFilePosts;
+      stdout.write("...done\n");
 
-        for (var element in initialEvents) { element.eventData.kind == 1? numUserPosts++: numUserPosts;}
-        numUserPosts -= numFilePosts;
-        stdout.write("...done\n");//received $numUserPosts new posts made by the user\n");
+      Set<String> userEvents = getOnlyUserEvents(initialEvents, userPublicKey);
+      print('Total events fetched till now: ${initialEvents.length}. Total user events fetched: ${userEvents.length}');
 
-        Set<String> userEvents = getOnlyUserEvents(initialEvents, userPublicKey);
-        print('Total events fetched till now: ${initialEvents.length}. Total user events fetched: ${userEvents.length}');
+      // Phase 2: channels, follow feed, and profile/contact-list metadata.
+      relays.beginEosePhase();
+      getKindEvents([40, 41], gListRelayUrls, limitPerSubscription, getSecondsDaysAgo(limitSelfEvents));
+      getKindEvents([42], gListRelayUrls, 3 * limitPerSubscription, getSecondsDaysAgo(limitOthersEvents));
 
-        // get events from channels of user; gets public as well as encrypted channels
-        //Set<String> userChannels = getUserChannels(initialEvents, userPublicKey);
-        //printSet(userChannels, "user channels: \n", "\n");
-        //getIdAndMentionEvents(gListRelayUrls, userChannels, limitPerSubscription, 0, getSecondsDaysAgo(limitOthersEvents), "#e", "ids");
+      for (var e in initialEvents) {
+        processKind3Event(e);
+      } // first process the kind 3 event ; basically populate the global structure that holds this info
+     
+      Set<String> contacts = {};
+      Set<String> pTags  = {};
 
-        getKindEvents([40, 41], gListRelayUrls, limitPerSubscription, getSecondsDaysAgo(limitSelfEvents));
-        getKindEvents([42], gListRelayUrls, 3 * limitPerSubscription, getSecondsDaysAgo(limitOthersEvents));        
+      if( userPublicKey != "") {
+        // get the latest kind 3 event for the user, which has the 'follows' list
+        Event? contactEvent = getContactEvent(userPublicKey);
 
-        for (var e in initialEvents) {
-          processKind3Event(e);
-        } // first process the kind 3 event ; basically populate the global structure that holds this info
-       
-        Set<String> contacts = {};
-        Set<String> pTags  = {};
-
-        if( userPublicKey != "") {
-          // get the latest kind 3 event for the user, which has the 'follows' list
-          Event? contactEvent = getContactEvent(userPublicKey);
-
-          // if contact list was found, get user's feed; also get some default contacts
-          if (contactEvent != null ) {
-            if(gDebug > 0) print("In main: found contact list: \n ${contactEvent.originalJson}");
-              for (var contact in contactEvent.eventData.contactList) {
-              contacts.add(contact.contactPubkey);
-            }
-          } else {
-            print("Could not find your contact list.");
+        // if contact list was found, get user's feed; also get some default contacts
+        if (contactEvent != null ) {
+          if(gDebug > 0) print("In main: found contact list: \n ${contactEvent.originalJson}");
+            for (var contact in contactEvent.eventData.contactList) {
+            contacts.add(contact.contactPubkey);
           }
+        } else {
+          print("Could not find your contact list.");
         }
+      }
 
-        // fetch extra events for people who don't have too large a follow list
-        if( contacts.union(gDefaultFollows).length < gMaxPtagsToGet ) {
-          // calculate top mentioned ptags, and then get the events for those users
-          pTags = getpTags(initialEvents, gMaxPtagsToGet);
-        }
+      // fetch extra events for people who don't have too large a follow list
+      if( contacts.union(gDefaultFollows).length < gMaxPtagsToGet ) {
+        // calculate top mentioned ptags, and then get the events for those users
+        pTags = getpTags(initialEvents, gMaxPtagsToGet);
+      }
 
-        print("pTags = ${pTags.length}");
+      print("pTags = ${pTags.length}");
 
-        // get only limited number of contacts otherwise relays get less responsive
-        int maxContactsFetched = 700;
-        if( contacts.length > maxContactsFetched) {
-          int i = 0;
-          contacts.retainWhere((element) => i++ < maxContactsFetched); // retain only first 200, whichever they may be
-        }
+      // get only limited number of contacts otherwise relays get less responsive
+      int maxContactsFetched = 700;
+      if( contacts.length > maxContactsFetched) {
+        int i = 0;
+        contacts.retainWhere((element) => i++ < maxContactsFetched); // retain only first 200, whichever they may be
+      }
 
-        getMultiUserEvents(gListRelayUrls, contacts.union(gDefaultFollows).union(pTags).difference(usersFetched), 4 * limitPerSubscription, getSecondsDaysAgo(limitOthersEvents));
-        usersFetched = usersFetched.union(gDefaultFollows).union(contacts).union(pTags);
-        
-        // get meta events of all users fetched 
-        getMultiUserEvents(gListRelayUrls, usersFetched, 10 *  limitPerSubscription, getSecondsDaysAgo(limitSelfEvents*100), {0,3});
-        print("fetched meta of ${usersFetched.length}");
+      getMultiUserEvents(gListRelayUrls, contacts.union(gDefaultFollows).union(pTags).difference(usersFetched), 4 * limitPerSubscription, getSecondsDaysAgo(limitOthersEvents));
+      usersFetched = usersFetched.union(gDefaultFollows).union(contacts).union(pTags);
 
+      // Kind 0 (profile) and kind 3 (contact list) are replaceable events, so
+      // do NOT pass a `since` filter: profiles older than 200-400 days must
+      // still be returned. Smaller author batches avoid relay limit starvation.
+      final List<String> metaUsers = usersFetched.toList()..sort();
+      for( int i = 0; i < metaUsers.length; i += gMaxAuthorsInProfileRequest) {
+        final int end = (i + gMaxAuthorsInProfileRequest) < metaUsers.length
+                        ? i + gMaxAuthorsInProfileRequest
+                        : metaUsers.length;
+        getMultiUserEvents(gListRelayUrls, metaUsers.sublist(i, end).toSet(), gProfileRequestLimit, 0, {0,3});
+      }
+      print("Requested meta of ${metaUsers.length} users in ${(metaUsers.length / gMaxAuthorsInProfileRequest).ceil()} batches");
 
-        void resetRelays() {
-          relays.closeAll(); 
+      stdout.write('Waiting for feed and profiles to come in..............');
+      await waitForEosePhase(Duration(seconds: maxStartupWaitSeconds));
+      initialEvents.addAll(getRecievedEvents());
+      clearEvents();
+      stdout.write("done\n");
+      if( gDebug > 0) log.info("Received feed events.");
 
-          /*getMultiUserEvents(gListRelayUrls1, usersFetched, 4 *  limitPerSubscription, getTimeSecondsAgo(1), {0,3});
-          getMultiUserEvents(gListRelayUrls1, contacts.union(gDefaultFollows).union(pTags).difference(usersFetched), 4 * limitPerSubscription, getTimeSecondsAgo(1));
-          getKindEvents([40, 41], gListRelayUrls1, limitPerSubscription, getTimeSecondsAgo(1));
-          getKindEvents([42], gListRelayUrls1, 3 * limitPerSubscription, getTimeSecondsAgo(1));        
-          getUserEvents(gListRelayUrls1, userPublicKey, limitPerSubscription, getTimeSecondsAgo(1));
-          getMentionEvents(gListRelayUrls1, {userPublicKey}, limitPerSubscription, getTimeSecondsAgo(1), "#p");       
-          */
-        }
+      // Only now that stored-event phases are complete, close sockets and start
+      // the live subscription.
+      relays.reset(); // close old relay sockets and reset connection bookkeeping
+      String req = '["REQ","latest_live_all",{"limit":40000,"kinds":[0,1,3,4,5,6,7,40,41,42,104,140,141,142],"since":${getTimeSecondsAgo(gSecsLatestLive).toString()}}]';
+      sendRequest(gListRelayUrls, req);
 
-        stdout.write('Waiting for feed to come in..............');
-        Future.delayed(Duration(milliseconds: gDefaultNumWaitSeconds * 1), () {
-
-            initialEvents.addAll(getRecievedEvents());
-            clearEvents();
-
-            stdout.write("done\n");
-            if( gDebug > 0) log.info("Received ptag events events.");
-
-            //resetRelays();
-            relays = Relays({}, {}, {}); // reset relay value
-          
-            String req = '["REQ","latest_live_all",{"limit":40000,"kinds":[0,1,3,4,5,6,7,40,41,42,104,140,141,142],"since":${getTimeSecondsAgo(gSecsLatestLive).toString()}}]';
-            sendRequest(gListRelayUrls, req);
-            //getMultiUserEvents(gListRelayUrls1, usersFetched, 10 *  limitPerSubscription, getSecondsDaysAgo(limitSelfEvents*100), {0,3});
-
-            // Create tree from all events that's have yet been received/accumulated
-            Store node = getTree(initialEvents);
-            gStore = node;
-           
-            mainMenuUi(node);
-          });
-      });
+      // Create tree from all events accumulated so far
+      Store node = getTree(initialEvents);
+      gStore = node;
+      await mainMenuUi(node);
     } on FormatException catch (e) {
       print(e.message);
       return;

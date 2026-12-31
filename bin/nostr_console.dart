@@ -422,7 +422,7 @@ Future<void> main(List<String> arguments) async {
 
       Set<String> usersFetched = {userPublicKey};
 
-      stdout.write('Waiting for user posts to come in.....');
+      stdout.writeln('Waiting for user posts to come in.....');
       await waitForEosePhase(Duration(seconds: maxStartupWaitSeconds));
       initialEvents.addAll(getRecievedEvents());
       clearEvents();
@@ -491,7 +491,7 @@ Future<void> main(List<String> arguments) async {
       }
       print("Requested meta of ${metaUsers.length} users in ${(metaUsers.length / gMaxAuthorsInProfileRequest).ceil()} batches");
 
-      stdout.write('Waiting for feed and profiles to come in..............');
+      stdout.writeln('Waiting for feed and profiles to come in..............');
       await waitForEosePhase(Duration(seconds: maxStartupWaitSeconds));
       initialEvents.addAll(getRecievedEvents());
       clearEvents();

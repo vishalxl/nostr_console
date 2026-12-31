@@ -89,8 +89,7 @@ Set<String> workingRelays = {
   "wss://relay.snort.social",
   "wss://relay.primal.net",
   "wss://nostr.hifish.org",
-  "wss://nostr.mom",
-  "wss://relay.damus.io"
+  "wss://nostr.mom"
 };
 
 String defaultServerUrl       = "wss://nos.lol";

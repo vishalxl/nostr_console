@@ -1211,85 +1211,27 @@ class Store {
       return numMessagesDecrypted;
   }
  
-  static void handleInitialKind1(Tree tree, Map<String, Tree> tempChildEventsMap, 
-                          List<Tree> topLevelTrees, List<String> tempWithoutParent, Set<String> eventIdsToFetch) {
-
-    // find its parent and then add this element to that parent Tree
-    String parentId = tree.event.eventData.getParent(tempChildEventsMap);
-
-    if( parentId != "") {
-
-      if( tree.event.eventData.id == gCheckEventId) {
-        if(gDebug >= 0) print("In Tree FromEvents: e tag not empty. its parent id = $parentId  for id: $gCheckEventId");
+  /// Attaches [child] under [parent] unless it is already present or would
+  /// create a cycle (walking parent chains via [allEventsMap]).
+  static void _attachChildOnce(
+      Tree parent, Tree child, Map<String, Tree> allEventsMap) {
+    if (identical(parent, child)) return;
+    for (final Tree existing in parent.children) {
+      if (identical(existing, child) ||
+          existing.event.eventData.id == child.event.eventData.id) {
+        return;
       }
-
-      if(tempChildEventsMap.containsKey( parentId)) {
-        // if parent is in store
-        if( tree.event.eventData.id == gCheckEventId) {
-          if(gDebug >= 0) print("In Tree FromEvents: found its parent $parentId : for id: $gCheckEventId");
-        }
-
-        if( tempChildEventsMap[parentId]?.event.eventData.kind != 1) {
-          // first check there isn't already a dummy in top trees
-          bool dummyParentAlreadyExists = false;
-          for( int i = 0; i < topLevelTrees.length; i++) {
-            if( topLevelTrees[i].event.eventData.id == parentId) {
-              dummyParentAlreadyExists = true;
-              topLevelTrees[i].children.add(tree); 
-              break;
-            }
-          }
-
-          if(!dummyParentAlreadyExists) {
-            Event dummy = Event("","",  EventData(parentId,gDummyAccountPubkey, tree.event.eventData.createdAt, 1, "<Event is not of Kind 1>", [], [], [], [[]], {}), [""], "[json]");
-
-            Tree dummyTopNode = Tree.withoutStore(dummy, []);
-            dummyTopNode.children.add(tree);   
-            topLevelTrees.add(dummyTopNode);
-          } // else is handled in above for loop itself
-          
-          tempWithoutParent.add(tree.event.eventData.id); 
-          // dont add this dummy in dummyEventIds list ( cause that's used to fetch events not in store)
-        } else {
-          tempChildEventsMap[parentId]?.children.add(tree);
-        }
-      } else {
-        // in case where the parent of the new event is not in the pool of all events, 
-        // then we create a dummy event and put it at top ( or make this a top event?) TODO handle so that this can be replied to, and is fetched
-
-        if( parentId.length == 64) {
-          // add the dummy evnets to top level trees, so that their real children get printed too with them so no post is missed by reader
-
-          // first check there isn't already a dummy in top trees
-          bool dummyParentAlreadyExists = false;
-          for( int i = 0; i < topLevelTrees.length; i++) {
-            if( topLevelTrees[i].event.eventData.id == parentId) {
-              dummyParentAlreadyExists = true;
-              topLevelTrees[i].children.add(tree); 
-              break;
-            }
-          }
-
-          if(!dummyParentAlreadyExists) {
-            // kind 1 is needed to enable search etc . the dummy pubkey distinguishes it as a dummy node
-            Event dummy = Event("","",  EventData(parentId,gDummyAccountPubkey, tree.event.eventData.createdAt, 1, "Missing event (not yet found on any relay)", [], [], [], [[]], {}), [""], "[json]");
-            Tree dummyTopNode = Tree.withoutStore(dummy, []);
-            dummyTopNode.children.add(tree);
-            tempWithoutParent.add(tree.event.eventData.id); 
-            eventIdsToFetch.add(parentId);
-            topLevelTrees.add(dummyTopNode);
-          }
-        }
-        else {
-          if( gDebug > 0) {
-            print("--------\ngot invalid parentId in fromEvents: $parentId");
-            print("original json of event:\n${tree.event.originalJson}");
-          }
-        }
-      }
-    } else {
-      // is not a parent, has no parent tag. then make it its own top tree, which will be done later in the calling function
     }
+    // Walk upward from parent; if we reach the child, linking would cycle.
+    String currentId = parent.event.eventData.id;
+    final Set<String> seen = <String>{child.event.eventData.id};
+    for (int i = 0; i < 128 && currentId.isNotEmpty; i++) {
+      if (!seen.add(currentId)) return;
+      final Tree? node = allEventsMap[currentId];
+      if (node == null) break;
+      currentId = node.event.eventData.getParent(allEventsMap);
+    }
+    parent.children.add(child);
   }
 
   /// ********************************************************************************************************************************
@@ -1323,70 +1265,102 @@ class Store {
     Set<String> eventIdsToFetch = {};
     Set<String> allEncryptedGroupInviteIds = {};
 
-    tempChildEventsMap.forEach((newEventId, tree) {
+    // Non-kind-1 processing (channels, DMs, reactions, encrypted invites).
+    for (final Tree tree in tempChildEventsMap.values.toList()) {
       if( gDebug > 0 ) {
-        print("In Tree FromEvents: processing event id $newEventId");
+        print("In Tree FromEvents: processing event id ${tree.event.eventData.id}");
       }
-      
+
       int eKind = tree.event.eventData.kind;
 
       // these are handled in another iteration ( cause first private messages need to be populated)
       if( eKind >= 140 && eKind <= 142 ) {
-        return;
+        continue;
       }
 
-      if(   eKind == 42 || eKind == 40 ){
+      if( eKind == 42 || eKind == 40 ){
         handleChannelEvents(channels, tempChildEventsMap, tree.event);
-        return;
+        continue;
       }
 
       if( (eKind == 1 && tree.event.eventData.getSpecificTag("location") != null )
         || (eKind == 1 && tree.event.eventData.getTTags() != null)){
         handleChannelEvents(channels, tempChildEventsMap, tree.event);
-        // same as above but no return cause these are processed as kind 1 too
+        // same as above but no continue cause these are processed as kind 1 too
       }
 
       if( eKind == 4) {
         handleDirectMessage(tempDirectRooms, tempChildEventsMap, tree.event);
-        return;
+        continue;
       }
 
       if( eKind == gSecretMessageKind) {
         // add the event id to given structure if its a valid message
         if( isValidDirectMessage(tree.event.eventData, acceptableKind: gSecretMessageKind)) {
-          //print("adding to enc list");
           allEncryptedGroupInviteIds.add(tree.event.eventData.id);
         }
-        return;
+        continue;
       }
 
       if( eKind == 7) {
-        //if( localDebug) print("processing reaction");
         processReaction(tree.event, tempChildEventsMap);
-        return;
+        continue;
       }
 
       // if reacted to event is not in store, then add it to dummy list so it can be fetched
       if( tree.event.eventData.eTags.isNotEmpty && tree.event.eventData.eTags.last.isNotEmpty) {
         String reactedToId  = tree.event.eventData.eTags.last[0];
         if( !tempChildEventsMap.containsKey(reactedToId) && tree.event.eventData.createdAt > getSecondsDaysAgo(3)) {
-          //print("liked event not found in store.");
           eventIdsToFetch.add(reactedToId);
         }
       }
+    }
 
-      if( tree.event.eventData.id == gCheckEventId) {
-        print("In fromEvent: got evnet id $gCheckEventId");
+    // Two-pass kind 1 thread assembly. Pass 1 registers exactly one dummy
+    // parent per missing 64-hex parent ID; Pass 2 links every event to its
+    // resolved parent in chronological order. This avoids order-dependent
+    // duplicate dummy+real top nodes and never leaves a real parent unlinked.
+    final List<Tree> realKind1 = <Tree>[];
+    final Set<String> missingParents = <String>{};
+    for (final Tree tree in tempChildEventsMap.values) {
+      if (tree.event.eventData.kind != 1) continue;
+      realKind1.add(tree);
+      final String parentId = tree.event.eventData.getParent(tempChildEventsMap);
+      if (parentId.isNotEmpty &&
+          parentId.length == 64 &&
+          !tempChildEventsMap.containsKey(parentId)) {
+        missingParents.add(parentId);
       }
+    }
+    final int dummyCreatedAt = realKind1.isNotEmpty
+        ? realKind1.first.event.eventData.createdAt
+        : 0;
+    for (final String parentId in missingParents) {
+      final Event dummy = Event('', '', EventData(parentId, gDummyAccountPubkey,
+          dummyCreatedAt, 1, 'Missing event (not yet found on any relay)',
+          [], [], [], [[]], {}), [''], '[json]');
+      tempChildEventsMap[parentId] = Tree.withoutStore(dummy, <Tree>[]);
+      eventIdsToFetch.add(parentId);
+    }
 
-      if( tree.event.eventData.kind != 1) {
-        return;
+    realKind1.sort((Tree a, Tree b) =>
+        a.event.eventData.createdAt.compareTo(b.event.eventData.createdAt));
+    for (final Tree tree in realKind1) {
+      final String parentId = tree.event.eventData.getParent(tempChildEventsMap);
+      final Tree? parent = parentId.isEmpty ? null : tempChildEventsMap[parentId];
+      if (parent == null) {
+        if (parentId.isNotEmpty && gDebug > 0) {
+          print('Could not resolve parent $parentId for ${tree.event.eventData.id}');
+        }
+        topLevelTrees.add(tree);
+        if (parentId.isNotEmpty) tempWithoutParent.add(tree.event.eventData.id);
+      } else {
+        _attachChildOnce(parent, tree, tempChildEventsMap);
+        if (parent.event.eventData.pubkey == gDummyAccountPubkey) {
+          tempWithoutParent.add(tree.event.eventData.id);
+        }
       }
-
-      // will handle kind 1 
-      handleInitialKind1(tree, tempChildEventsMap, topLevelTrees, tempWithoutParent, eventIdsToFetch);
-
-    }); // going over tempChildEventsMap and adding children to their parent's .children list
+    }
 
     // for pubkeys that don't have any kind 0 events ( but have other events), add then to global kind0 store so they can still be accessed
     tempChildEventsMap.forEach((key, value) {
@@ -1417,9 +1391,12 @@ class Store {
       }
     });
 
-    // add parent trees as top level child trees of this tree
-    for( var tree in tempChildEventsMap.values) {
-      if( tree.event.eventData.kind == 1 &&  tree.event.eventData.getParent(tempChildEventsMap) == "") {  // only posts which are parents
+    // Add the dummy placeholder trees as top-level nodes (real top-level posts
+    // were already added in pass 2).
+    for (final Tree tree in tempChildEventsMap.values) {
+      if (tree.event.eventData.kind == 1 &&
+          tree.event.eventData.pubkey == gDummyAccountPubkey &&
+          !topLevelTrees.any((Tree t) => identical(t, tree))) {
         topLevelTrees.add(tree);
       }
     }
@@ -1587,44 +1564,38 @@ class Store {
                 }
 
             } else {
-                // if it has a parent , then add the newTree as the parent's child
+                // if it has a parent, add the newTree as the parent's child
                 if( allChildEventsMap.containsKey(parentId)) {
+                  _attachChildOnce(allChildEventsMap[parentId]!, newTree, allChildEventsMap);
                   if(localDebug) print("    added to parent $parentId");
-                  allChildEventsMap[parentId]?.children.add(newTree);
-
-                  if(localDebug) print("    Got a child of $parentId. where new event id = ${newTree.event.eventData.id}");
-                  if( allChildEventsMap[parentId]?.event.eventData.pubkey == gDummyAccountPubkey) {
-                    if(localDebug) print("    parent is dummy");
-                  }
-
-                  topPosts.removeWhere((tree) => tree.event.eventData.id == newTree.event.eventData.id); // remove from top posts if it was there
-
+                  topPosts.removeWhere((tree) => tree.event.eventData.id == newTree.event.eventData.id);
                 } else {
-                  if(localDebug) print("    Parent not found. Creating a dummy for parent, and adding this as child of that dummy.");
-                  // create top unknown parent and then add it
-                  Event dummy = Event("","",  EventData(parentId, gDummyAccountPubkey, newTree.event.eventData.createdAt, 1, "Missing event (not yet found on any relay)", [], [], [], [[]], {}), [""], "[json]");
-                  Tree dummyTopNode = Tree.withoutStore(dummy, []);
-                  dummyTopNode.children.add(newTree);
-                  bool alreadyAdded = false;
-                  for ( int i = 0; i < topPosts.length; i++) {
-                    if( topPosts[i].event.eventData.id == newTree.event.eventData.id) {
-                      topPosts[i] = dummyTopNode;
-                      alreadyAdded = true;
+                  if(localDebug) print("    Parent not found. Creating/reusing dummy for parent $parentId.");
+                  // Reuse an existing dummy top node for this parentId instead of
+                  // creating a new fragmented thread for every child.
+                  Tree? dummyTopNode;
+                  for (final Tree t in topPosts) {
+                    if (t.event.eventData.id == parentId &&
+                        t.event.eventData.pubkey == gDummyAccountPubkey) {
+                      dummyTopNode = t;
                       break;
                     }
                   }
-
-                  if( !alreadyAdded) {
-                    topPosts.add(dummyTopNode);
+                  if (dummyTopNode == null &&
+                      allChildEventsMap[parentId]?.event.eventData.pubkey == gDummyAccountPubkey) {
+                    dummyTopNode = allChildEventsMap[parentId];
                   }
-
-                  allChildEventsMap.addAll({parentId: dummyTopNode});
-
-                  // add it to list to fetch it from relays
-                  if( parentId.length == 64) {
-                    dummyEventIds.add(parentId);
-                    if(localDebug) print("    parent added to dummyEventIds list.");
-                  }                  
+                  if (dummyTopNode == null) {
+                    final Event dummy = Event('', '', EventData(parentId, gDummyAccountPubkey,
+                        newTree.event.eventData.createdAt, 1, 'Missing event (not yet found on any relay)',
+                        [], [], [], [[]], {}), [''], '[json]');
+                    dummyTopNode = Tree.withoutStore(dummy, <Tree>[]);
+                    topPosts.add(dummyTopNode);
+                    allChildEventsMap[parentId] = dummyTopNode;
+                    if (parentId.length == 64) dummyEventIds.add(parentId);
+                  }
+                  _attachChildOnce(dummyTopNode, newTree, allChildEventsMap);
+                  topPosts.removeWhere((tree) => tree.event.eventData.id == newTree.event.eventData.id);
                 }
             }
 

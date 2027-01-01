@@ -158,6 +158,162 @@ void main() async {
     await server.close(force: true);
   });
 
+  Event makeTaggedEvent(String id, String pubkey, int createdAt, List<List<String>> tags) {
+    final List<List<String>> eTags = <List<String>>[];
+    for (final List<String> tag in tags) {
+      if (tag.isNotEmpty && tag[0] == 'e') eTags.add(tag.sublist(1));
+    }
+    final EventData data = EventData(
+        id, pubkey, createdAt, 1, 'hello', eTags, [], [], tags, {});
+    return Event('EVENT', id, data, <String>[''], '');
+  }
+
+  test('getParent_reads_nip10_reply_marker', () {
+    final String rootId = 'a' * 64;
+    final String replyId = 'b' * 64;
+    final Map<String, Tree> map = <String, Tree>{
+      rootId: Tree.withoutStore(
+          Event('EVENT', rootId,
+              EventData(rootId, 'pk', 1, 1, 'root', [], [], [], [], {}),
+              <String>[''], ''), <Tree>[]),
+      replyId: Tree.withoutStore(
+          Event('EVENT', replyId,
+              EventData(replyId, 'pk', 2, 1, 'reply', [], [], [], [], {}),
+              <String>[''], ''), <Tree>[]),
+    };
+    final EventData withHint = EventData('c1', 'pk', 3, 1, 'child',
+        <List<String>>[<String>[rootId, '', 'root'], <String>[replyId, '', 'reply']],
+        <String>[], <Contact>[],
+        <List<String>>[<String>['e', rootId, '', 'root'], <String>['e', replyId, '', 'reply']],
+        <String>{});
+    expect(withHint.getParent(map), replyId);
+
+    final EventData withoutHint = EventData('c2', 'pk', 4, 1, 'child',
+        <List<String>>[<String>[rootId, 'root'], <String>[replyId, 'reply']],
+        <String>[], <Contact>[],
+        <List<String>>[<String>['e', rootId, 'root'], <String>['e', replyId, 'reply']],
+        <String>{});
+    expect(withoutHint.getParent(map), replyId);
+  });
+
+  test('fromEvents_links_real_parent_and_child_without_dummy_duplicate', () {
+    final String parentId = 'a' * 64;
+    final String childId = 'b' * 64;
+    final Event parent = makeTaggedEvent(parentId, 'pk', 100, <List<String>>[]);
+    final Event child = makeTaggedEvent(childId, 'pk', 101, <List<String>>[
+      <String>['e', parentId, '', 'root'],
+    ]);
+    final Store store = Store.fromEvents(<Event>{child, parent});
+    expect(store.topPosts.length, 1);
+    expect(store.topPosts.first.event.eventData.id, parentId);
+    expect(store.topPosts.first.children.length, 1);
+    expect(store.topPosts.first.children.first.event.eventData.id, childId);
+  });
+
+  test('processIncomingEvent_reuses_one_dummy_for_siblings', () {
+    final Store store = Store(<Tree>[], <String, Tree>{}, <String>[], <Channel>[],
+        <Channel>[], <DirectMessageRoom>[], <String>{});
+    final String parentId = 'c' * 64;
+    final Event c1 = makeTaggedEvent('d' * 64, 'pk', 100, <List<String>>[
+      <String>['e', parentId, '', 'reply'],
+    ]);
+    final Event c2 = makeTaggedEvent('e' * 64, 'pk', 101, <List<String>>[
+      <String>['e', parentId, '', 'reply'],
+    ]);
+    store.processIncomingEvent(<Event>{c1, c2});
+    expect(store.topPosts.length, 1);
+    expect(store.topPosts.first.event.eventData.id, parentId);
+    expect(store.topPosts.first.children.length, 2);
+    store.processIncomingEvent(<Event>{c1}); // duplicate reprocessing
+    expect(store.topPosts.first.children.length, 2);
+  });
+
+  test('getParent_prefers_nip10_reply_marker_over_last_e_tag', () {
+    final String rootId = '1' * 64;
+    final String replyId = '2' * 64;
+    final Map<String, Tree> map = <String, Tree>{
+      rootId: Tree.withoutStore(
+          Event('EVENT', rootId,
+              EventData(rootId, 'pk', 1, 1, 'r', [], [], [], [], {}),
+              <String>[''], ''), <Tree>[]),
+      replyId: Tree.withoutStore(
+          Event('EVENT', replyId,
+              EventData(replyId, 'pk', 2, 1, 'p', [], [], [], [], {}),
+              <String>[''], ''), <Tree>[]),
+    };
+    // Root tag comes LAST: the deprecated heuristic would return rootId.
+    final EventData child = EventData('c', 'pk', 3, 1, 'child',
+        <List<String>>[<String>[replyId, '', 'reply'], <String>[rootId, '', 'root']],
+        <String>[], <Contact>[],
+        <List<String>>[<String>['e', replyId, '', 'reply'], <String>['e', rootId, '', 'root']],
+        <String>{});
+    expect(child.getParent(map), replyId);
+
+    // With only a root marker, rootId is used.
+    final EventData rootOnly = EventData('c2', 'pk', 4, 1, 'child',
+        <List<String>>[<String>[rootId, '', 'root']], <String>[], <Contact>[],
+        <List<String>>[<String>['e', rootId, '', 'root']], <String>{});
+    expect(rootOnly.getParent(map), rootId);
+  });
+
+  test('fromEvents_handles_out_of_order_children_and_missing_parent', () {
+    final String rootId = 'a' * 64;
+    final String replyId = 'b' * 64;
+    final String missing = 'c' * 64;
+    final Event root = makeTaggedEvent(rootId, 'pk', 100, <List<String>>[]);
+    final Event reply = makeTaggedEvent(replyId, 'pk', 200, <List<String>>[
+      <String>['e', rootId, '', 'root'],
+    ]);
+    final Event c1 = makeTaggedEvent('d' * 64, 'pk', 300, <List<String>>[
+      <String>['e', missing, '', 'root'],
+    ]);
+    final Event c2 = makeTaggedEvent('e' * 64, 'pk', 301, <List<String>>[
+      <String>['e', missing, '', 'root'],
+    ]);
+    final Event c3 = makeTaggedEvent('f' * 64, 'pk', 302, <List<String>>[
+      <String>['e', missing, '', 'root'],
+    ]);
+    final Store store = Store.fromEvents(<Event>{c3, reply, c1, root, c2});
+    expect(store.topPosts.length, 2);
+    final Tree dummy = store.topPosts.firstWhere(
+        (Tree t) => t.event.eventData.id == missing);
+    final Tree realRoot = store.topPosts.firstWhere(
+        (Tree t) => t.event.eventData.id == rootId);
+    expect(dummy.event.eventData.pubkey, gDummyAccountPubkey);
+    expect(dummy.children.length, 3);
+    expect(realRoot.children.length, 1);
+    expect(realRoot.children.first.event.eventData.id, replyId);
+  });
+
+  test('processIncomingEvent_rejects_duplicate_children_and_cycles', () {
+    final Store store = Store(<Tree>[], <String, Tree>{}, <String>[], <Channel>[],
+        <Channel>[], <DirectMessageRoom>[], <String>{});
+    final String a = 'a' * 64;
+    final String b = 'b' * 64;
+    final Event evA = makeTaggedEvent(a, 'pk', 100, <List<String>>[
+      <String>['e', b, '', 'reply'],
+    ]);
+    final Event evB = makeTaggedEvent(b, 'pk', 101, <List<String>>[
+      <String>['e', a, '', 'reply'],
+    ]);
+    store.processIncomingEvent(<Event>{evA, evB});
+    for (final Tree t in store.topPosts) {
+      expect(t.children.any((Tree c) => c.event.eventData.id == t.event.eventData.id),
+          isFalse);
+    }
+
+    final String parentId = 'c' * 64;
+    final Event child = makeTaggedEvent('d' * 64, 'pk', 102, <List<String>>[
+      <String>['e', parentId, '', 'root'],
+    ]);
+    store.processIncomingEvent(<Event>{child});
+    store.processIncomingEvent(<Event>{child}); // duplicate
+    final Tree dummy = store.topPosts.firstWhere(
+        (Tree t) => t.event.eventData.id == parentId);
+    expect(dummy.children.length, 1);
+    expect(() => store.printLatestThreadsByUser('pk', 10), returnsNormally);
+  });
+
   test('printLatestThreadsByUser shows latest 10 threads regardless of age', () {
     Tree makePost(String pubkey, int createdAt) {
       final EventData data = EventData(

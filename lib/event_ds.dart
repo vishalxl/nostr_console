@@ -139,47 +139,31 @@ class EventData {
 
     if( eTags.isNotEmpty) {
 
-      int numRoot = 0, numReply = 0;
-
-      // first go over all tags and find out at least one reply and root tag, and count their numbers
+      // NIP-10: eTags hold everything after the leading "e", so a tag
+      // ["e", <id>, <relay-hint>, "reply"] becomes [<id>, <relay-hint>, "reply"]
+      // and the marker is at index 2 (or index 1 when the relay hint is omitted).
       String rootId = "", replyId = "";
-      for( int i = 0; i < eTags.length; i++) {
+      for (int i = 0; i < eTags.length; i++) {
+        if (eTags[i].isEmpty) continue;
         String eventId = eTags[i][0];
-        if( eventId == id) continue; // ignore self-referencing e tags
-        if( eTags[i].length >= 4) {
-          if( eTags[i][3].toLowerCase() == "root") {
-            numRoot++;
-            rootId = eventId;
-          } else {
-            if( eTags[i][3].toLowerCase() == "reply") {
-              numReply++;
-              replyId = eventId;
-            }
-          }
+        if (eventId == id) continue; // ignore self-referencing e tags
+        String marker = '';
+        if (eTags[i].length >= 3) {
+          marker = eTags[i][2].toLowerCase();
+        } else if (eTags[i].length == 2) {
+          final String candidate = eTags[i][1].toLowerCase();
+          if (candidate == 'root' || candidate == 'reply') marker = candidate;
+        }
+        if (marker == 'reply') {
+          replyId = eventId;
+        } else if (marker == 'root') {
+          rootId = eventId;
         }
       }
-  
-      // then depending on the numbers and values ( of root and replyto) return the parent
-      if( replyId.isNotEmpty) {
-        if( numReply == 1) {
-          return replyId;
-        } else {
-          // if there are multiple reply's we can't tell which is which, so we return the one at top
-          if( replyId.isNotEmpty) { 
-            return replyId;  
-          } else {
-            // this is case when there is no reply id . should not actually happen given if conditions
-            if( rootId.isNotEmpty) {
-              return rootId;
-            }
-          }
-        }
-      } else {
-        if( rootId.isNotEmpty) {
-          //printWarning("returning root id. no reply id found.");
-          return rootId;
-        }
-      }
+
+      // Prefer the immediate reply parent; fall back to root when no reply marker.
+      if (replyId.isNotEmpty) return replyId;
+      if (rootId.isNotEmpty) return rootId;
 
 
       // but if reply/root tags don't work, then try to look for parent tag with the deprecated logic from NIP-10
@@ -201,9 +185,10 @@ class EventData {
               return parentId;
             }
           } else {
-            // if first e tag ( from end, which is the immediate parent) does not exist in the store, then return that eventID still. 
-            // Child comment would get a dummy parent, and called could then fetch that event
-            return eventId;
+            // if first e tag (from end, which is the immediate parent) does not
+            // exist in the store, return it so a dummy parent can be created and
+            // the missing event fetched (only valid 64-hex event IDs).
+            if (eventId.length == 64) return eventId;
           }
         }
       }

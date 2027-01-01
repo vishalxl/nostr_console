@@ -9,47 +9,39 @@ import 'package:nostr_console/user.dart';
 import 'package:bip340/bip340.dart';
 import 'package:nostr_console/nip_019.dart';
 
-Future<void> processAnyIncomingEvents(Store node, [bool printNotifications = true])  async {
-  //print("In process incoming");
+Future<void> processAnyIncomingEvents(Store node, [bool printNotifications = true]) async {
   reAdjustAlignment();
 
   const int waitMilliSeconds1 = 100, waitMilliSeconds2 = 200;
+  await Future<void>.delayed(const Duration(milliseconds: waitMilliSeconds1));
 
-  Future<void> foo1() async {
-    await Future.delayed(Duration(milliseconds: waitMilliSeconds1));
-    return;
+  // Give the relay isolate a short window to deliver newly received events,
+  // then process them as part of this awaited call rather than a detached
+  // fire-and-forget timer (which could interleave with or crash the menu loop).
+  await Future<void>.delayed(const Duration(milliseconds: waitMilliSeconds2));
+  try {
+    await Future<void>.delayed(Duration.zero, () {
+      final Set<String> newEventIds = node.processIncomingEvent(getRecievedEvents());
+      clearEvents();
+
+      if (printNotifications) {
+        // print all the new trees, the ones that we want to print
+        print("");
+        final List<int> numPrinted1 = node.printTreeNotifications(newEventIds);
+
+        // need to clear because only top 20 events in each thread are printed or cleared with above
+        int clearNotifications(Tree t) => t.treeSelector_clearNotifications();
+        node.traverseStoreTrees(clearNotifications);
+
+        // print direct room notifications if any, and print summary of all notifications printed
+        directRoomNotifications(node, numPrinted1[0], numPrinted1[2]);
+      }
+    }).timeout(const Duration(seconds: 5), onTimeout: () {
+      if (gDebug > 0) print('Info: incoming event processing timed out.');
+    });
+  } catch (e) {
+    if (gDebug > 0) print('Info: error while processing incoming events: $e');
   }
-  await foo1();
-
-  // need a bit of wait to give other events to execute, so do a delay, which allows
-  // relays to recieve and handle new events
-  Future.delayed(const Duration(milliseconds: waitMilliSeconds2 ), ()  {
-    
-    Set<String> newEventIds = node.processIncomingEvent(getRecievedEvents());
-    clearEvents();
-
-    List<int> numPrinted1 = [0,0,0];
-    if( printNotifications) {
-      // print all the new trees, the ones that we want to print
-      print("");
-      numPrinted1 = node.printTreeNotifications(newEventIds);
-
-      // need to clear because only top 20 events in each thread are printed or cleared with above
-      int clearNotifications (Tree t) => t.treeSelector_clearNotifications();
-      node.traverseStoreTrees(clearNotifications);
-
-      // print direc room notifications if any, and print summary of all notifications printed
-      directRoomNotifications(node, numPrinted1[0], numPrinted1[2]);
-    }
-
-  });
-
-  
-  Future<void> foo() async {
-    await Future.delayed(Duration(milliseconds: waitMilliSeconds2));
-    return;
-  }
-  await foo();
 }
 
 String mySign(String privateKey, String msg) {

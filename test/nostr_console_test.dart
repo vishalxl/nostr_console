@@ -153,6 +153,28 @@ void main() async {
     expect(top.event.eventData.id, anyOf('event_A', 'event_B'));
   });
 
+  test('children_traversals_terminate_on_cycle', () async {
+    final EventData dataA = EventData(
+        'cycle_A', 'pubkey', 1752181331, 1, 'A',
+        <List<String>>[], <String>[], <Contact>[], <List<String>>[], <String>{'x'},
+        isNotification: true);
+    final EventData dataB = EventData(
+        'cycle_B', 'pubkey', 1752181332, 1, 'B',
+        <List<String>>[], <String>[], <Contact>[], <List<String>>[], <String>{'y'},
+        isNotification: true);
+    final Tree treeA = Tree.withoutStore(Event('EVENT', 'cycle_A', dataA, <String>[''], ''), <Tree>[]);
+    final Tree treeB = Tree.withoutStore(Event('EVENT', 'cycle_B', dataB, <String>[''], ''), <Tree>[]);
+    treeA.children.add(treeB);
+    treeB.children.add(treeA); // cyclic children graph
+
+    await Future<void>.sync(() {
+      expect(treeA.treeSelector_clearNotifications(), 2);
+      expect(treeA.count(), 2);
+      expect(treeA.getMostRecentTime(0), greaterThanOrEqualTo(1752181332));
+      expect(treeA.treeSelectorUserPostAndLike(<String>{'pubkey'}), isTrue);
+    }).timeout(const Duration(seconds: 2));
+  });
+
   test('printEventNode', () {
     Store  store     = exampleStore;
     Tree  tree       = exampleTree;

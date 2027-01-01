@@ -478,7 +478,9 @@ class Tree {
   }
 
   // returns the time of the most recent comment
-  int getMostRecentTime(int mostRecentTime) {
+  int getMostRecentTime(int mostRecentTime, [Set<Tree>? visited]) {
+    final Set<Tree> seen = visited ?? <Tree>{};
+    if (!seen.add(this)) return mostRecentTime;
     if( children.isEmpty)   {
       return event.eventData.createdAt;
     }
@@ -488,7 +490,7 @@ class Tree {
 
     int mostRecentIndex = -1;
     for( int i = 0; i < children.length; i++) {
-      int mostRecentChild = children[i].getMostRecentTime(mostRecentTime);
+      int mostRecentChild = children[i].getMostRecentTime(mostRecentTime, seen);
       if( mostRecentTime <= mostRecentChild) {
         mostRecentTime = mostRecentChild;
         mostRecentIndex = i;
@@ -505,7 +507,9 @@ class Tree {
 
   // returns true if the tree or its children has a reply or like for the user with public key pk; and notification flags are set for such events
   // only new controls whether replies/likes recieved are ignored if the user has already 
-  bool treeSelectorotificationsFor(Set<String> pubkeys, [bool onlyNew = false]) {
+  bool treeSelectorotificationsFor(Set<String> pubkeys, [bool onlyNew = false, Set<Tree>? visited]) {
+    final Set<Tree> seen = visited ?? <Tree>{};
+    if (!seen.add(this)) return false;
     bool hasReaction  = false;
     bool childMatches = false;
     bool isMentioned  = false;
@@ -546,7 +550,7 @@ class Tree {
     }
 
     for( int i = 0; i < children.length; i++ ) {
-      if( children[i].treeSelectorotificationsFor(pubkeys)) {
+      if( children[i].treeSelectorotificationsFor(pubkeys, onlyNew, seen)) {
         childMatches = true;
       }
     }
@@ -559,14 +563,16 @@ class Tree {
 
   // returns true if the tree has a reply by any of the pubkeys sent
   // only used by writefile
-  bool treeSelectorUserPosted(Set<String> pubkeys, [bool checkChildrenToo = false]) {
+  bool treeSelectorUserPosted(Set<String> pubkeys, [bool checkChildrenToo = false, Set<Tree>? visited]) {
+    final Set<Tree> seen = visited ?? <Tree>{};
+    if (!seen.add(this)) return false;
 
     if( pubkeys.contains(event.eventData.pubkey)) {
       return true;
     }
 
     for( int i = 0; i < children.length; i++ ) {
-      if( children[i].treeSelectorUserPosted(pubkeys)) {
+      if( children[i].treeSelectorUserPosted(pubkeys, checkChildrenToo, seen)) {
         return true;
       }
     }
@@ -576,10 +582,12 @@ class Tree {
 
   // returns true if the tree has a reply by any of the pubkeys sent
   // only used by writefile
-  bool treeSelectorUserReplies(Set<String> pubkeys) {
+  bool treeSelectorUserReplies(Set<String> pubkeys, [Set<Tree>? visited]) {
+    final Set<Tree> seen = visited ?? <Tree>{};
+    if (!seen.add(this)) return false;
 
     for( int i = 0; i < children.length; i++ ) {
-      if( children[i].treeSelectorUserPosted(pubkeys)) {
+      if( children[i].treeSelectorUserPosted(pubkeys, false, seen)) {
         return true;
       }
     }
@@ -602,7 +610,9 @@ class Tree {
 
 
   // returns true if the tree (or its children, depending on flag) has a post or like by user; and notification flags are set for such events
-  bool treeSelectorUserPostAndLike(Set<String> pubkeys, { bool enableNotifications = true, bool checkChildrenToo = true}) {
+  bool treeSelectorUserPostAndLike(Set<String> pubkeys, { bool enableNotifications = true, bool checkChildrenToo = true, Set<Tree>? visited}) {
+    final Set<Tree> seen = visited ?? <Tree>{};
+    if (!seen.add(this)) return false;
     bool hasReacted = false;
 
     if( gReactions.containsKey(event.eventData.id))  {
@@ -623,7 +633,7 @@ class Tree {
 
     if( checkChildrenToo ) {
       for( int i = 0; i < children.length; i++ ) {
-        if( children[i].treeSelectorUserPostAndLike(pubkeys, enableNotifications: enableNotifications)) {
+        if( children[i].treeSelectorUserPostAndLike(pubkeys, enableNotifications: enableNotifications, visited: seen)) {
           childMatches = true;
         }
       }
@@ -668,7 +678,9 @@ class Tree {
   } // end treeSelectorDMtoFromUser()
 
   // returns true if the given words exists in it or its children
-  bool treeSelectorHasWords(String word) {
+  bool treeSelectorHasWords(String word, [Set<Tree>? visited]) {
+    final Set<Tree> seen = visited ?? <Tree>{};
+    if (!seen.add(this)) return false;
     if( event.eventData.content.length > 2000) { // ignore if content is too large, takes lot of time
       return false;
     }
@@ -680,7 +692,7 @@ class Tree {
         continue;
       }
 
-      if( children[i].treeSelectorHasWords(word)) {
+      if( children[i].treeSelectorHasWords(word, seen)) {
         childMatches = true;
       }
     }
@@ -705,7 +717,9 @@ class Tree {
   } // end treeSelectorHasWords()
 
   // returns true if the event or any of its children were made from the given client, and they are marked for notification
-  bool treeSelectorClientName(String clientName) {
+  bool treeSelectorClientName(String clientName, [Set<Tree>? visited]) {
+    final Set<Tree> seen = visited ?? <Tree>{};
+    if (!seen.add(this)) return false;
 
     bool byClient = false;
     List<List<String>> tags = event.eventData.tags;
@@ -722,7 +736,7 @@ class Tree {
 
     bool childMatch = false;
     for( int i = 0; i < children.length; i++ ) {
-      if( children[i].treeSelectorClientName(clientName)) {
+      if( children[i].treeSelectorClientName(clientName, seen)) {
         childMatch = true;
       }
     }
@@ -734,7 +748,9 @@ class Tree {
   } // end treeSelectorClientName()
 
   // returns true if the event or any of its children were made from the given client, and they are marked for notification
-  bool treeSelector_hasNotifications() {
+  bool treeSelector_hasNotifications([Set<Tree>? visited]) {
+    final Set<Tree> seen = visited ?? <Tree>{};
+    if (!seen.add(this)) return false;
 
     bool hasNotifications = false;
     if( event.eventData.isNotification || event.eventData.newLikes.isNotEmpty) {
@@ -743,7 +759,7 @@ class Tree {
 
     bool childMatch = false;
     for( int i = 0; i < children.length; i++ ) {
-      if( children[i].treeSelector_hasNotifications()) {
+      if( children[i].treeSelector_hasNotifications(seen)) {
         childMatch = true;
         break;
       }
@@ -757,7 +773,9 @@ class Tree {
 
 
   // clears all notifications; returns true always
-  int treeSelector_clearNotifications() {
+  int treeSelector_clearNotifications([Set<Tree>? visited]) {
+    final Set<Tree> seen = visited ?? <Tree>{};
+    if (!seen.add(this)) return 0;
     int count = 0;
 
     if( event.eventData.isNotification) {
@@ -771,14 +789,16 @@ class Tree {
     }
 
     for( int i = 0; i < children.length; i++ ) {
-      count += children[i].treeSelector_clearNotifications();
+      count += children[i].treeSelector_clearNotifications(seen);
     }
 
     return count;
   } // end treeSelector_clearNotifications()
 
   // counts all valid events in the tree: ignores the dummy nodes that are added for events which aren't yet known
-  int count() {
+  int count([Set<Tree>? visited]) {
+    final Set<Tree> seen = visited ?? <Tree>{};
+    if (!seen.add(this)) return 0;
     int totalCount = 0;
 
     if( event.eventData.pubkey != gDummyAccountPubkey) { // don't count dummy events
@@ -786,7 +806,7 @@ class Tree {
     }
 
     for(int i = 0; i < children.length; i++) {
-      totalCount += children[i].count(); // then add all the children
+      totalCount += children[i].count(seen); // then add all the children
     }
 
     return totalCount;

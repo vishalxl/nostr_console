@@ -56,7 +56,7 @@ class Relays {
     requestedUsers.forEach((String url, Set<String> users) {
       relays[url] = Relay(url, users, 0, 0);
     });
-    _warnedRelays.clear();
+    _lastWarnAt.clear();
     phaseSubscriptions.clear();
     _eoseReceivedKeys.clear();
     relayIsolate.closeAll();
@@ -203,6 +203,12 @@ class Relays {
 
 /// Called by [relayIsolate] for every EVENT frame received in the worker.
 /// Event parsing and deduplication happen here, on the main isolate.
+void _onRelayEventBatch(String relayUrl, List<String> rawEvents) {
+  for (final String raw in rawEvents) {
+    _onRelayEvent(relayUrl, raw);
+  }
+}
+
 void _onRelayEvent(String relayUrl, String rawJson) {
   try {
     final Event event = Event.fromJson(rawJson, relayUrl);
@@ -217,8 +223,9 @@ void _onRelayEvent(String relayUrl, String rawJson) {
   }
 }
 
-// Avoid printing the same relay failure over and over during the session.
-final Set<String> _warnedRelays = <String>{};
+// Cooldown so a flapping relay (connect -> immediate close -> reconnect) cannot
+// flood stdout or starve the menu loop with repeated failure messages.
+final Map<String, DateTime> _lastWarnAt = <String, DateTime>{};
 
 // Keys of the form "<relayUrl>|<subscriptionId>" for which EOSE was received.
 final Set<String> _eoseReceivedKeys = <String>{};
@@ -256,9 +263,11 @@ Future<void> waitForEosePhase(Duration maxWait, {Set<String>? relayUrls}) async 
 }
 
 void _warnOnce(String relayUrl, String message) {
-  if (_warnedRelays.add(relayUrl)) {
-    printWarning('Relay $relayUrl: $message');
-  }
+  final DateTime now = DateTime.now();
+  final DateTime? last = _lastWarnAt[relayUrl];
+  if (last != null && now.difference(last).inSeconds < 60) return;
+  _lastWarnAt[relayUrl] = now;
+  printWarning('Relay $relayUrl: $message');
 }
 
 void _onRelayStatus(String relayUrl, bool connected, String? reason) {
@@ -267,7 +276,6 @@ void _onRelayStatus(String relayUrl, bool connected, String? reason) {
   relay.connected = connected;
   if (connected) {
     relay.lastError = null;
-    _warnedRelays.remove(relayUrl);
   } else {
     final shortReason = (reason ?? 'not connected').replaceAll('\n', ' ');
     relay.lastError = shortReason;
@@ -290,6 +298,7 @@ void _onRelayNotice(String relayUrl, String rawFrame) {
 /// (e.g. --request="" with a cached events file) never open an isolate.
 final RelayIsolate relayIsolate = RelayIsolate(
   onEvent: _onRelayEvent,
+  onEventBatch: _onRelayEventBatch,
   onStatus: _onRelayStatus,
   onNotice: _onRelayNotice,
   onEose: _onRelayEose,

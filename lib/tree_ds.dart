@@ -1690,12 +1690,19 @@ class Store {
       }
     }
 
-    // get dummy events
-    sendEventsRequest(gListRelayUrls, dummyEventIds);
+    // get dummy events (bounded to avoid a REQ storm after long idle periods)
+    if (dummyEventIds.isNotEmpty) {
+      final Set<String> toFetch = dummyEventIds.length > gMaxDummyEventsPerBatch
+          ? dummyEventIds.take(gMaxDummyEventsPerBatch).toSet()
+          : dummyEventIds;
+      sendEventsRequest(gListRelayUrls, toFetch);
+    }
 
-    int totalTreeSize = 0;
-    for (var element in topPosts) {totalTreeSize += element.count();}
-    if(gDebug > 0 || localDebug) print("In end of insertEvents: allChildEventsMap size = ${allChildEventsMap.length}; mainTree count = $totalTreeSize");
+    if (gDebug > 0 || localDebug) {
+      int totalTreeSize = 0;
+      for (var element in topPosts) {totalTreeSize += element.count();}
+      print("In end of insertEvents: allChildEventsMap size = ${allChildEventsMap.length}; mainTree count = $totalTreeSize");
+    }
     if(gDebug > 0 || localDebug)  print("Returning ${newEventIdsSet.length} new notification-type events, which are ${newEventIdsSet.length < 10 ? newEventIdsSet: " <had more than 10 elements>"} ");
     return newEventIdsSet;
   } // end processIncomingEvent()
@@ -1785,7 +1792,12 @@ class Store {
     gFollowList = getFollows(userPublicKey);
 
     List<int> ret = [0,0,0];
-    for (var t in topNotificationTree) {
+    final int totalNotificationTrees = topNotificationTree.length;
+    final int toPrint = totalNotificationTrees > gMaxNotificationsPrintedPerCycle
+        ? gMaxNotificationsPrintedPerCycle
+        : totalNotificationTrees;
+    for (int i = 0; i < toPrint; i++) {
+      Tree t = topNotificationTree[i];
       Set<String> followList = getFollows(userPublicKey);
       bool selectorTrees_followActionsWithNotifications (Tree t) => 
                                                   t.treeSelectorUserPostAndLike( followList, enableNotifications: true);
@@ -1796,6 +1808,14 @@ class Store {
         ret[2] += temp[2];
         //print("\n");
       }
+    }
+    // Clear notification flags on the skipped trees so they don't accumulate;
+    // the user can browse them through the regular menus.
+    for (int i = toPrint; i < totalNotificationTrees; i++) {
+      topNotificationTree[i].treeSelector_clearNotifications();
+    }
+    if (totalNotificationTrees > toPrint) {
+      print('\n... and ${totalNotificationTrees - toPrint} more notification threads not printed; use the menus to browse them.');
     }
 
     return ret;

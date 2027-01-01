@@ -70,6 +70,38 @@ void main() async {
     await server.close(force: true);
   });
 
+  test('relay_isolate_delivers_event_batches_with_ack', () async {
+    final HttpServer server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    server.listen((HttpRequest request) async {
+      final WebSocket socket = await WebSocketTransformer.upgrade(request);
+      socket.listen((dynamic data) {
+        if (data is String && data.startsWith('["REQ"')) {
+          for (int i = 0; i < 3; i++) {
+            socket.add('["EVENT","b",{"id":"batch_ev_$i","kind":1,"pubkey":"aa","created_at":1,"tags":[],"content":"hi","sig":"bb"}]');
+          }
+          socket.add('["EOSE","b"]');
+        }
+      }, onDone: () => socket.close());
+    });
+
+    final ReceivePort donePort = ReceivePort();
+    final List<String> received = <String>[];
+    final RelayIsolate isolate = RelayIsolate(
+      onEvent: (String relayUrl, String rawJson) {},
+      onEventBatch: (String relayUrl, List<String> events) {
+        received.addAll(events);
+        if (received.length >= 3) donePort.sendPort.send('done');
+      },
+    );
+    await isolate.start();
+    isolate.send('ws://127.0.0.1:${server.port}', '["REQ","b",{"limit":3}]');
+    await donePort.first.timeout(const Duration(seconds: 5));
+    expect(received.length, 3);
+    await isolate.shutdown();
+    donePort.close();
+    await server.close(force: true);
+  });
+
   test('relay_isolate_forwards_eose', () async {
     final HttpServer server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
     server.listen((HttpRequest request) async {

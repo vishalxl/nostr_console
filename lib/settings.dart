@@ -210,6 +210,9 @@ const int gMaxInValidInputAccepted = 40;
 const int gMinLud06AddressLength = 10; // used in printProfile
 const int gMinLud16AddressLength = 3; // used in printProfile
 
+const int gMaxEventsPerUiCycle = 400; // cap events processed in one menu loop
+const int gMaxNotificationsPrintedPerCycle = 10; // cap notification threads printed at once
+const int gMaxDummyEventsPerBatch = 100; // cap missing-parent REQs per batch
 const int gMaxEventsInThreadPrinted = 20;
 const int gMaxInteger = 100000000000; // used in printTree
 String gWarning_TOO_MANY_TREES = "Note: This thread has more replies than those printed. Search for top post by id to see it fully.";

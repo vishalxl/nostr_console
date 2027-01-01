@@ -21,8 +21,16 @@ Future<void> processAnyIncomingEvents(Store node, [bool printNotifications = tru
   await Future<void>.delayed(const Duration(milliseconds: waitMilliSeconds2));
   try {
     await Future<void>.delayed(Duration.zero, () {
-      final Set<String> newEventIds = node.processIncomingEvent(getRecievedEvents());
-      clearEvents();
+      // Process a bounded chunk so a long idle backlog cannot freeze the menu.
+      final Set<Event> pending = getRecievedEvents();
+      final Set<Event> chunk = <Event>{};
+      for (final Event event in pending) {
+        if (chunk.length >= gMaxEventsPerUiCycle) break;
+        chunk.add(event);
+      }
+      pending.removeAll(chunk);
+
+      final Set<String> newEventIds = node.processIncomingEvent(chunk);
 
       if (printNotifications) {
         // print all the new trees, the ones that we want to print

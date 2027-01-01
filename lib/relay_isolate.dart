@@ -10,10 +10,12 @@ import 'package:web_socket_channel/io.dart';
 /// can be passed between them. Only immutable/sendable messages go over the ports:
 ///
 ///   main -> worker : {type: 'send',    relayUrl: String, request: String}
+///                    {type: 'ack'}
 ///                    {type: 'closeAll'}
 ///                    {type: 'shutdown'}
 ///   worker -> main : {type: 'ready',   sendPort: SendPort}
-///                    {type: 'event',   relayUrl: String, data: String}  (raw EVENT json)
+///                    {type: 'batch',   relayUrl: String, events: List<String>} (raw EVENT json)
+///                    {type: 'event',   relayUrl: String, data: String}  (single-event fallback)
 ///                    {type: 'status',  relayUrl: String, connected: bool, reason: String?}
 ///                    {type: 'notice',  relayUrl: String, message: String}
 ///                    {type: 'ok',      relayUrl: String, eventId: String, accepted: bool, reason: String}
@@ -25,16 +27,26 @@ import 'package:web_socket_channel/io.dart';
 /// handed back to the main isolate, which reconstructs Event objects with the
 /// existing Event.fromJson and merges them into the Store.
 const String kRelayCmdSend = 'send';
+const String kRelayCmdAck = 'ack';
 const String kRelayCmdCloseAll = 'closeAll';
 const String kRelayCmdShutdown = 'shutdown';
 const String kRelayMsgReady = 'ready';
 const String kRelayMsgEvent = 'event';
+const String kRelayMsgBatch = 'batch';
 const String kRelayMsgStatus = 'status';
 const String kRelayMsgNotice = 'notice';
 const String kRelayMsgOk = 'ok';
 const String kRelayMsgEose = 'eose';
 
+// Backpressure limits: at most [kMaxInFlightBatches] batches of up to
+// [kMaxBatchSize] events are handed to the main isolate before it acks them,
+// and at most [kMaxQueuedBatches] batches are buffered in the worker.
+const int kMaxBatchSize = 100;
+const int kMaxInFlightBatches = 2;
+const int kMaxQueuedBatches = 50;
+
 typedef RelayEventCallback = void Function(String relayUrl, String rawJson);
+typedef RelayEventBatchCallback = void Function(String relayUrl, List<String> rawEvents);
 typedef RelayStatusCallback = void Function(String relayUrl, bool connected, String? reason);
 typedef RelayNoticeCallback = void Function(String relayUrl, String rawFrame);
 typedef RelayOkCallback = void Function(
@@ -49,6 +61,7 @@ typedef RelayEoseCallback = void Function(String relayUrl, String subscriptionId
 class RelayIsolate {
   RelayIsolate({
     required this.onEvent,
+    this.onEventBatch,
     this.onStatus,
     this.onNotice,
     this.onOk,
@@ -58,6 +71,7 @@ class RelayIsolate {
   }) : _debugProvider = debugProvider;
 
   final RelayEventCallback onEvent;
+  final RelayEventBatchCallback? onEventBatch;
   final RelayStatusCallback? onStatus;
   final RelayNoticeCallback? onNotice;
   final RelayOkCallback? onOk;
@@ -164,6 +178,25 @@ class RelayIsolate {
       case kRelayMsgEvent:
         onEvent(message['relayUrl'] as String, message['data'] as String);
         break;
+      case kRelayMsgBatch:
+        final String relayUrl = message['relayUrl'] as String;
+        final List<dynamic> rawEvents =
+            (message['events'] as List<dynamic>?) ?? <dynamic>[];
+        final List<String> events = <String>[];
+        for (final dynamic raw in rawEvents) {
+          if (raw is String) events.add(raw);
+        }
+        final RelayEventBatchCallback? batchHandler = onEventBatch;
+        if (batchHandler != null) {
+          batchHandler(relayUrl, events);
+        } else {
+          for (final String raw in events) {
+            onEvent(relayUrl, raw);
+          }
+        }
+        // Credit-based backpressure: allow the worker to send the next batch.
+        _sendCommand(<String, dynamic>{'type': kRelayCmdAck});
+        break;
       case kRelayMsgStatus:
         onStatus?.call(
           message['relayUrl'] as String,
@@ -227,6 +260,13 @@ class _WorkerRelay {
   final IOWebSocketChannel channel;
 }
 
+class _EventBatch {
+  _EventBatch(this.relayUrl, this.events);
+
+  final String relayUrl;
+  final List<String> events;
+}
+
 class _RelayWorker {
   _RelayWorker({required SendPort eventPort, required this.debug})
       : _eventPort = eventPort;
@@ -237,6 +277,13 @@ class _RelayWorker {
   final Map<String, Future<bool>> _pendingConnections = <String, Future<bool>>{};
   final Set<String> _seenEventIds = <String>{};
 
+  // Bounded batch queue for credit-based flow control to the main isolate.
+  final Map<String, List<String>> _currentBatch = <String, List<String>>{};
+  final List<_EventBatch> _batchQueue = <_EventBatch>[];
+  Timer? _flushTimer;
+  int _inFlightBatches = 0;
+  int _droppedEvents = 0;
+
   /// Incremented on every reset/shutdown so in-flight connection attempts from
   /// an earlier subscription generation cannot open sockets afterwards.
   int _generation = 0;
@@ -245,6 +292,10 @@ class _RelayWorker {
     switch (command['type']) {
       case kRelayCmdSend:
         _send(command['relayUrl'] as String, command['request'] as String);
+        break;
+      case kRelayCmdAck:
+        if (_inFlightBatches > 0) _inFlightBatches--;
+        _pumpBatches();
         break;
       case kRelayCmdCloseAll:
         _closeAll();
@@ -378,11 +429,52 @@ class _RelayWorker {
     final eventId = eventBody['id'] as String;
     if (!_seenEventIds.add(eventId)) return;
 
-    _eventPort.send(<String, dynamic>{
-      'type': kRelayMsgEvent,
-      'relayUrl': relayUrl,
-      'data': data,
-    });
+    _enqueueEvent(relayUrl, data);
+  }
+
+  void _enqueueEvent(String relayUrl, String data) {
+    final List<String> batch =
+        _currentBatch.putIfAbsent(relayUrl, () => <String>[]);
+    batch.add(data);
+    if (batch.length >= kMaxBatchSize) {
+      _flushRelayBatch(relayUrl);
+    } else {
+      // Flush partial batches promptly without spinning a timer per event.
+      _flushTimer ??= Timer.periodic(
+          const Duration(milliseconds: 50), (_) => _flushAllBatches());
+    }
+  }
+
+  void _flushAllBatches() {
+    for (final String url in _currentBatch.keys.toList()) {
+      _flushRelayBatch(url);
+    }
+  }
+
+  void _flushRelayBatch(String relayUrl) {
+    final List<String>? events = _currentBatch.remove(relayUrl);
+    if (events == null || events.isEmpty) return;
+    if (_batchQueue.length >= kMaxQueuedBatches) {
+      _batchQueue.removeAt(0);
+      _droppedEvents += events.length;
+      if (debug > 0) {
+        print('Relay event backlog full; dropped $_droppedEvents events.');
+      }
+    }
+    _batchQueue.add(_EventBatch(relayUrl, events));
+    _pumpBatches();
+  }
+
+  void _pumpBatches() {
+    while (_inFlightBatches < kMaxInFlightBatches && _batchQueue.isNotEmpty) {
+      final _EventBatch batch = _batchQueue.removeAt(0);
+      _inFlightBatches++;
+      _eventPort.send(<String, dynamic>{
+        'type': kRelayMsgBatch,
+        'relayUrl': batch.relayUrl,
+        'events': batch.events,
+      });
+    }
   }
 
   void _reportStatus(String relayUrl, bool connected, String? reason) {
@@ -412,5 +504,10 @@ class _RelayWorker {
       _drop(relayUrl);
     }
     _seenEventIds.clear();
+    _flushTimer?.cancel();
+    _flushTimer = null;
+    _currentBatch.clear();
+    _batchQueue.clear();
+    _inFlightBatches = 0;
   }
 }

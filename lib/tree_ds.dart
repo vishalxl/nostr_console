@@ -399,6 +399,7 @@ class Tree {
   Event          event;                   // is dummy for very top level tree. Holds an event otherwise.
   List<Tree>     children;            // only has kind 1 events
   Store?         store;
+  int?           _cachedMostRecentTime; // invalidated whenever children or event change
 
   Tree(this.event, this.children,this.store );
   factory Tree.withoutStore(Event e, List<Tree> c) {
@@ -407,6 +408,19 @@ class Tree {
 
   void setStore(Store s) {
     store = s;
+  }
+
+  /// Clears the cached latest-reply time on this node and all its ancestors.
+  void invalidateRecentTimeCache([Set<Tree>? visited]) {
+    final Set<Tree> seen = visited ?? <Tree>{};
+    if (!seen.add(this)) return;
+    _cachedMostRecentTime = null;
+    final Store? s = store;
+    if (s == null) return;
+    final String parentId = event.eventData.getParent(s.allChildEventsMap);
+    if (parentId.isNotEmpty) {
+      s.allChildEventsMap[parentId]?.invalidateRecentTimeCache(seen);
+    }
   }
   
   /// ********************************************************************************************************************************
@@ -445,23 +459,25 @@ class Tree {
     }
 
     bool leftShifted = false;
+    int lastChildDepth = depth;
     for( int i = 0; i < children.length; i++) {
 
       if( countPrinted > maxToPrint) {
         break;
       }
 
-      // if the thread becomes too 'deep' then reset its depth, so that its 
-      // children will not be displayed too much on the right, but are shifted
-      // left by about <leftShiftThreadsBy> places
+      // Use a per-child depth so a deep branch's left-shift does not leak into
+      // its siblings.
+      int childDepth = depth;
       if( depth > gMaxDepthAllowed) {
-        depth = gMaxDepthAllowed - leftShiftThreadsBy;
-        printDepth(depth+1);
-        stdout.write("    ┌${getNumDashes((leftShiftThreadsBy + 1) * gSpacesPerDepth - 1, "─")}┘\n");        
+        childDepth = gMaxDepthAllowed - leftShiftThreadsBy;
+        printDepth(childDepth+1);
+        stdout.write("    ┌${getNumDashes((leftShiftThreadsBy + 1) * gSpacesPerDepth - 1, "─")}┘\n");
         leftShifted = true;
       }
+      lastChildDepth = childDepth;
 
-      List<int> temp = children[i].printTree(depth+1, newerThan, false, countPrinted, maxToPrint, userRelevant);
+      List<int> temp = children[i].printTree(childDepth+1, newerThan, false, countPrinted, maxToPrint, userRelevant);
       ret[1] += temp[1];
       ret[2] += temp[2];
       countPrinted += temp[1];
@@ -470,39 +486,31 @@ class Tree {
     // https://gist.github.com/dsample/79a97f38bf956f37a0f99ace9df367b9
     if( leftShifted) {
       stdout.write("\n");
-      printDepth(depth+1);
+      printDepth(lastChildDepth+1);
       print("    ┴"); // same spaces as when its left shifted
     } // end for loop
 
     return ret;
   }
 
-  // returns the time of the most recent comment
-  int getMostRecentTime(int mostRecentTime, [Set<Tree>? visited]) {
-    final Set<Tree> seen = visited ?? <Tree>{};
-    if (!seen.add(this)) return mostRecentTime;
-    if( children.isEmpty)   {
-      return event.eventData.createdAt;
+  /// Computes (and caches) the most recent post timestamp in this subtree.
+  int _computeMostRecentTime(Set<Tree> visited) {
+    final int? cached = _cachedMostRecentTime;
+    if (cached != null) return cached;
+    if (!visited.add(this)) return event.eventData.createdAt;
+    int latest = event.eventData.createdAt;
+    for (final Tree child in children) {
+      final int childTime = child._computeMostRecentTime(visited);
+      if (childTime > latest) latest = childTime;
     }
-    if( event.eventData.createdAt > mostRecentTime) {
-      mostRecentTime = event.eventData.createdAt;
-    }
+    _cachedMostRecentTime = latest;
+    return latest;
+  }
 
-    int mostRecentIndex = -1;
-    for( int i = 0; i < children.length; i++) {
-      int mostRecentChild = children[i].getMostRecentTime(mostRecentTime, seen);
-      if( mostRecentTime <= mostRecentChild) {
-        mostRecentTime = mostRecentChild;
-        mostRecentIndex = i;
-      }
-    }
-    if( mostRecentIndex == -1) { 
-      Tree? top = store?.getTopTree(this);
-      // typically this should not happen. child nodes/events can't be older than parents 
-      return (top?.event.eventData.createdAt)??mostRecentTime;
-    } else {
-      return mostRecentTime;
-    }
+  // returns the time of the most recent comment in this subtree
+  int getMostRecentTime(int mostRecentTime, [Set<Tree>? visited]) {
+    final int latest = _computeMostRecentTime(visited ?? <Tree>{});
+    return latest > mostRecentTime ? latest : mostRecentTime;
   }
 
   // returns true if the tree or its children has a reply or like for the user with public key pk; and notification flags are set for such events
@@ -1232,6 +1240,7 @@ class Store {
       currentId = node.event.eventData.getParent(allEventsMap);
     }
     parent.children.add(child);
+    parent.invalidateRecentTimeCache();
   }
 
   /// ********************************************************************************************************************************
@@ -1423,6 +1432,7 @@ class Store {
         if( gDebug >= 0 && newEvent.eventData.id == gCheckEventId) log.info("In processIncoming: Replaced old dummy event of id: ${newEvent.eventData.id}");
         tree.event = newEvent;
         allChildEventsMap[tree.event.eventData.id] = tree;
+        tree.invalidateRecentTimeCache();
         insertedInMap = true;
         if(false) print("    In replaceAndInsertInMap: replaced old ${tree.event.eventData.id}");
         break;
@@ -1433,7 +1443,8 @@ class Store {
   }
 
   void addToParent( String parentId, Tree newTree) {
-    allChildEventsMap[parentId]?.children.add(newTree);
+    final Tree? parent = allChildEventsMap[parentId];
+    if (parent != null) _attachChildOnce(parent, newTree, allChildEventsMap);
     topPosts.removeWhere((tree) => tree.event.eventData.id == newTree.event.eventData.id); // remove from top posts if it was there
   }
 
@@ -2799,8 +2810,8 @@ class Store {
               deletedEvent.eventData.isDeleted = true;
               deletedEvent.eventData.content = gDeletedEventMessage;
               deletedEvent.eventData.evaluatedContent = "";
-              EventData ed = deletedEvent.eventData;
-              deletedEvent.originalJson = '["EVENT","deleted",{"id":"${ed.id}","pubkey":"${ed.pubkey}","created_at":${ed.createdAt},"kind":1,"tags":[],"sig":"deleted","content":"deleted"}]';
+              // Keep originalJson intact: writeEventsToFile() persists it, so
+              // replacing it with a fabricated event would corrupt the cache.
               deletedEventIds.add( deletedEvent.eventData.id);
             }          
           }

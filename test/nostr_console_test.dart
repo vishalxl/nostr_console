@@ -314,6 +314,38 @@ void main() async {
     expect(() => store.printLatestThreadsByUser('pk', 10), returnsNormally);
   });
 
+  test('getMostRecentTime_cache_updates_when_child_added', () {
+    final Store store = Store(<Tree>[], <String, Tree>{}, <String>[], <Channel>[],
+        <Channel>[], <DirectMessageRoom>[], <String>{});
+    final String parentId = 'a' * 64;
+    final Event parent = makeTaggedEvent(parentId, 'pk', 100, <List<String>>[]);
+    store.processIncomingEvent(<Event>{parent});
+    expect(store.topPosts.single.getMostRecentTime(0), 100);
+    final Event child = makeTaggedEvent('b' * 64, 'pk', 500, <List<String>>[
+      <String>['e', parentId, '', 'reply'],
+    ]);
+    store.processIncomingEvent(<Event>{child});
+    expect(store.topPosts.single.getMostRecentTime(0), 500);
+  });
+
+  test('processDeleteEvent_preserves_originalJson', () {
+    final String postId = 'a' * 64;
+    final EventData data = EventData(
+        postId, 'pk', 100, 1, 'original text', [], [], [], [], {});
+    const String json = '["EVENT","sub",{"id":"aaaa","content":"original text"}]';
+    final Event post = Event('EVENT', postId, data, <String>[''], json);
+    final EventData deleteData = EventData(
+        'b' * 64, 'pk', 200, 5, '', [], [], [],
+        <List<String>>[<String>['e', postId]], <String>{});
+    final Event deleteEvent = Event('EVENT', 'b' * 64, deleteData, <String>[''], '');
+    final List<String> deleted = Store.processDeleteEvent(
+        <String, Tree>{postId: Tree.withoutStore(post, <Tree>[])}, deleteEvent);
+    expect(deleted, <String>[postId]);
+    expect(post.eventData.isDeleted, isTrue);
+    expect(post.eventData.content, gDeletedEventMessage);
+    expect(post.originalJson, json);
+  });
+
   test('printLatestThreadsByUser shows latest 10 threads regardless of age', () {
     Tree makePost(String pubkey, int createdAt) {
       final EventData data = EventData(

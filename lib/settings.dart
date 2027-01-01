@@ -53,6 +53,8 @@ int gDefaultNumWaitSeconds = 5000; // fallback wait (ms) for --request mode
 const int gDefaultStartupEoseWaitSeconds = 6; // max wait for EOSE during startup phases
 const int gMaxAuthorsInProfileRequest = 100; // smaller batches for kind 0/3 metadata
 const int gProfileRequestLimit = 2000; // per-batch limit for kind 0/3 metadata
+const int gMaxAuthorsInNotableRequest = 20; // small batches for well-known accounts' history
+const int gNotableRequestLimit = 1000; // per-batch limit for notable accounts' posts
 const int gMaxAuthorsInOneRequest = 300; // number of author requests to send in one request
 const int gMaxPtagsToGet          = 200; // maximum number of p tags that are taken from the comments of feed ( the top most, most frequent)
 
@@ -214,6 +216,7 @@ const int gMaxEventsPerUiCycle = 400; // cap events processed in one menu loop
 const int gMaxNotificationsPrintedPerCycle = 10; // cap notification threads printed at once
 const int gMaxDummyEventsPerBatch = 100; // cap missing-parent REQs per batch
 const int gMaxEventsInThreadPrinted = 20;
+const int gMaxProfileThreadsPrinted = 10; // latest threads shown on a user's profile
 const int gMaxInteger = 100000000000; // used in printTree
 String gWarning_TOO_MANY_TREES = "Note: This thread has more replies than those printed. Search for top post by id to see it fully.";
 

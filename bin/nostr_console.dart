@@ -235,9 +235,11 @@ Future<void> main(List<String> arguments) async {
       printSet( gListRelayUrls, "Primary relays that will be used: ", ",");
       //print("From among them, default relay: $defaultServerUrl");
       
+      bool daysSpecified = false;
       if( argResults[lastdaysArg] != null) {
         gNumLastDays =  int.parse(argResults[lastdaysArg]);
-        print("Going to show posts for last $gNumLastDays days");
+        daysSpecified = true;
+        print("Going to fetch posts for last $gNumLastDays days");
       }
 
       // lnqr will adjust width if needed; but it can be reset with --width because latter is processed afterwards
@@ -291,7 +293,7 @@ Future<void> main(List<String> arguments) async {
           print("Maximum depth cannot be less than $gMinimumDepthAllowed and cannot be more than $gMaximumDepthAllowed. Going to use the default maximum depth, which is $gDefaultMaxDepth.");
         } else {
           gMaxDepthAllowed = tempMaxDepth;
-          print("Going to take threads to maximum depth of $gNumLastDays days");
+          print("Going to take threads to maximum depth of $gMaxDepthAllowed");
         }
       }
 
@@ -365,7 +367,11 @@ Future<void> main(List<String> arguments) async {
 
       // if more than 1000 posts have already been read from the file, then don't get too many day's events. Only for last 3 days.
       // Note: startup waits are EOSE-driven now, so a large events file no longer shrinks the wait.
-      if(numFileEvents > 1000) {
+      if(daysSpecified) {
+        // Explicit --days overrides the default windows (and the large-file shrink).
+        limitSelfEvents = gNumLastDays;
+        limitOthersEvents = gNumLastDays;
+      } else if(numFileEvents > 1000) {
         limitSelfEvents = 4;
         limitOthersEvents = 3;
       } else {
@@ -490,6 +496,18 @@ Future<void> main(List<String> arguments) async {
         getMultiUserEvents(gListRelayUrls, metaUsers.sublist(i, end).toSet(), gProfileRequestLimit, 0, {0,3});
       }
       print("Requested meta of ${metaUsers.length} users in ${(metaUsers.length / gMaxAuthorsInProfileRequest).ceil()} batches");
+
+      // Well-known accounts (including Jack Dorsey) often post rarely, so give
+      // them a long-window kind 1 fetch in small batches with no `since` cutoff.
+      final List<String> notableUsers = gDefaultFollows.toList()..sort();
+      for( int i = 0; i < notableUsers.length; i += gMaxAuthorsInNotableRequest) {
+        final int end = (i + gMaxAuthorsInNotableRequest) < notableUsers.length
+                        ? i + gMaxAuthorsInNotableRequest
+                        : notableUsers.length;
+        getMultiUserEvents(gListRelayUrls, notableUsers.sublist(i, end).toSet(),
+                           gNotableRequestLimit, 0, {1});
+      }
+      print("Requested post history of ${notableUsers.length} well-known accounts");
 
       stdout.writeln('Waiting for feed and profiles to come in..............');
       await waitForEosePhase(Duration(seconds: maxStartupWaitSeconds));

@@ -1128,6 +1128,9 @@ class Event {
      return (other is Event) && eventData.id == other.eventData.id;
   }
 
+  @override
+  int get hashCode => eventData.id.hashCode;
+
   factory Event.fromJson(String d, String relay, [bool fromFile = false]) {
     try {
       if( d.length > gMaxEventLenthAccepted) {

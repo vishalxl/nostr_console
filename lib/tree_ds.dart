@@ -1904,6 +1904,54 @@ class Store {
 
     return ret;
   }
+
+  /// Most recent kind 1 / 42 post timestamp by [pubkey] anywhere in [node],
+  /// with cycle protection.
+  int _latestPostTimeByUser(Tree node, String pubkey, Set<Tree> visited) {
+    if (!visited.add(node)) return 0;
+    final EventData ed = node.event.eventData;
+    int latest = (ed.pubkey == pubkey && (ed.kind == 1 || ed.kind == 42))
+        ? ed.createdAt
+        : 0;
+    for (final Tree child in node.children) {
+      final int childLatest = _latestPostTimeByUser(child, pubkey, visited);
+      if (childLatest > latest) latest = childLatest;
+    }
+    return latest;
+  }
+
+  /// Prints up to [maxThreads] most recent threads in which [pubkey] wrote a
+  /// post, ordered by that user's own latest post in each thread, regardless
+  /// of how long ago they were written (profile view should not be limited by
+  /// the menu's gHoursDefaultPrint display window).
+  List<int> printLatestThreadsByUser(String pubkey, int maxThreads,
+      [int maxEventsPerThread = gMaxEventsInThreadPrinted]) {
+    gFollowList = getFollows(userPublicKey);
+    final List<MapEntry<Tree, int>> candidates = <MapEntry<Tree, int>>[];
+    for (final Tree top in topPosts) {
+      final int latest = _latestPostTimeByUser(top, pubkey, <Tree>{});
+      if (latest > 0) candidates.add(MapEntry<Tree, int>(top, latest));
+    }
+    candidates.sort((MapEntry<Tree, int> a, MapEntry<Tree, int> b) =>
+        b.value.compareTo(a.value));
+
+    final int count = candidates.length > maxThreads ? maxThreads : candidates.length;
+    final List<int> ret = <int>[0, 0, 0];
+    for (int i = 0; i < count; i++) {
+      final List<int> temp = printTopPost(
+          candidates[i].key, 0, DateTime(0), maxEventsPerThread);
+      ret[0] += temp[0];
+      ret[1] += temp[1];
+      ret[2] += temp[2];
+    }
+    if (candidates.isNotEmpty) {
+      print('\nShowing latest $count of ${candidates.length} threads containing'
+          ' posts by ${getAuthorName(pubkey)} (all dates).');
+    } else {
+      print('\nNo loaded threads containing posts by ${getAuthorName(pubkey)}.');
+    }
+    return ret;
+  }
  
   int getNumChannels() {
     return channels.length;

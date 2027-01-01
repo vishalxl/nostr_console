@@ -158,6 +158,39 @@ void main() async {
     await server.close(force: true);
   });
 
+  test('printLatestThreadsByUser shows latest 10 threads regardless of age', () {
+    Tree makePost(String pubkey, int createdAt) {
+      final EventData data = EventData(
+          'ev_${pubkey}_$createdAt', pubkey, createdAt, 1, 'hello',
+          [], [], [], [], {});
+      return Tree.withoutStore(
+          Event('EVENT', 'ev_${pubkey}_$createdAt', data, <String>[''], ''), <Tree>[]);
+    }
+    final List<Tree> tops = <Tree>[];
+    for (int i = 0; i < 12; i++) {
+      tops.add(makePost('target', 1000 + i * 100));
+    }
+    tops.add(makePost('other', 999999));
+    final Store store = Store(tops, <String, Tree>{}, <String>[], <Channel>[],
+        <Channel>[], <DirectMessageRoom>[], <String>{});
+    final List<int> counts = store.printLatestThreadsByUser('target', 10);
+    expect(counts[0], 10);
+    expect(counts[1], 10);
+    expect(store.printLatestThreadsByUser('nobody', 10)[0], 0);
+  });
+
+  test('event_equality_and_hashCode_dedup_in_set', () {
+    final EventData d1 = EventData(
+        'same_id', 'pubkey', 1, 1, 'a', [], [], [], [], {});
+    final EventData d2 = EventData(
+        'same_id', 'pubkey', 2, 1, 'b', [], [], [], [], {});
+    final Set<Event> events = <Event>{
+      Event('EVENT', 'same_id', d1, <String>[''], ''),
+      Event('EVENT', 'same_id', d2, <String>[''], ''),
+    };
+    expect(events.length, 1);
+  });
+
   test('getParent_ignores_self_reference', () {
     final EventData data = EventData(
         'self_id', 'pubkey', 1752181331, 1, 'content',

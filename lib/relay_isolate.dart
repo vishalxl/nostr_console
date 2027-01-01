@@ -195,7 +195,7 @@ class RelayIsolate {
           }
         }
         // Credit-based backpressure: allow the worker to send the next batch.
-        _sendCommand(<String, dynamic>{'type': kRelayCmdAck});
+        _sendCommand(<String, dynamic>{'type': kRelayCmdAck, 'isEventBatch': true});
         break;
       case kRelayMsgStatus:
         onStatus?.call(
@@ -260,11 +260,14 @@ class _WorkerRelay {
   final IOWebSocketChannel channel;
 }
 
-class _EventBatch {
-  _EventBatch(this.relayUrl, this.events);
+// Messages queued for delivery to the main isolate. Event batches consume a
+// credit (acked by main); control frames (EOSE/OK/NOTICE) are queued in the
+// same FIFO so EOSE can never overtake events from earlier batches.
+class _QueuedMessage {
+  _QueuedMessage(this.message, {this.isEventBatch = false});
 
-  final String relayUrl;
-  final List<String> events;
+  final Map<String, dynamic> message;
+  final bool isEventBatch;
 }
 
 class _RelayWorker {
@@ -279,7 +282,7 @@ class _RelayWorker {
 
   // Bounded batch queue for credit-based flow control to the main isolate.
   final Map<String, List<String>> _currentBatch = <String, List<String>>{};
-  final List<_EventBatch> _batchQueue = <_EventBatch>[];
+  final List<_QueuedMessage> _batchQueue = <_QueuedMessage>[];
   Timer? _flushTimer;
   int _inFlightBatches = 0;
   int _droppedEvents = 0;
@@ -294,7 +297,9 @@ class _RelayWorker {
         _send(command['relayUrl'] as String, command['request'] as String);
         break;
       case kRelayCmdAck:
-        if (_inFlightBatches > 0) _inFlightBatches--;
+        if ((command['isEventBatch'] as bool? ?? true) && _inFlightBatches > 0) {
+          _inFlightBatches--;
+        }
         _pumpBatches();
         break;
       case kRelayCmdCloseAll:
@@ -396,7 +401,7 @@ class _RelayWorker {
     // NIP-42 auth challenges (AUTH). Forward the first two so the UI can show
     // why a relay returned no events instead of silently looking empty.
     if (frameType == 'CLOSE' || frameType == 'NOTICE') {
-      _eventPort.send(<String, dynamic>{
+      _enqueueControl(<String, dynamic>{
         'type': kRelayMsgNotice,
         'relayUrl': relayUrl,
         'message': data,
@@ -404,7 +409,10 @@ class _RelayWorker {
       return;
     }
     if (frameType == 'EOSE' && json.length >= 2 && json[1] is String) {
-      _eventPort.send(<String, dynamic>{
+      // Flush any partial event batch for this relay before queueing EOSE so
+      // EOSE can never reach main before the events it concludes.
+      _flushRelayBatch(relayUrl);
+      _enqueueControl(<String, dynamic>{
         'type': kRelayMsgEose,
         'relayUrl': relayUrl,
         'subscriptionId': json[1],
@@ -412,7 +420,7 @@ class _RelayWorker {
       return;
     }
     if (frameType == 'OK' && json.length >= 4) {
-      _eventPort.send(<String, dynamic>{
+      _enqueueControl(<String, dynamic>{
         'type': kRelayMsgOk,
         'relayUrl': relayUrl,
         'eventId': json[1],
@@ -461,19 +469,27 @@ class _RelayWorker {
         print('Relay event backlog full; dropped $_droppedEvents events.');
       }
     }
-    _batchQueue.add(_EventBatch(relayUrl, events));
+    _batchQueue.add(_QueuedMessage(<String, dynamic>{
+      'type': kRelayMsgBatch,
+      'relayUrl': relayUrl,
+      'events': events,
+    }, isEventBatch: true));
+    _pumpBatches();
+  }
+
+  void _enqueueControl(Map<String, dynamic> message) {
+    if (_batchQueue.length >= kMaxQueuedBatches) {
+      _batchQueue.removeAt(0);
+    }
+    _batchQueue.add(_QueuedMessage(message));
     _pumpBatches();
   }
 
   void _pumpBatches() {
     while (_inFlightBatches < kMaxInFlightBatches && _batchQueue.isNotEmpty) {
-      final _EventBatch batch = _batchQueue.removeAt(0);
-      _inFlightBatches++;
-      _eventPort.send(<String, dynamic>{
-        'type': kRelayMsgBatch,
-        'relayUrl': batch.relayUrl,
-        'events': batch.events,
-      });
+      final _QueuedMessage item = _batchQueue.removeAt(0);
+      if (item.isEventBatch) _inFlightBatches++;
+      _eventPort.send(item.message);
     }
   }
 

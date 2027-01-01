@@ -8,6 +8,7 @@ import 'package:nostr_console/utils.dart';
 import 'package:nostr_console/user.dart';
 import 'package:bip340/bip340.dart';
 import 'package:nostr_console/nip_019.dart';
+import 'package:nostr_console/wot.dart';
 
 Future<void> processAnyIncomingEvents(Store node, [bool printNotifications = true]) async {
   reAdjustAlignment();
@@ -313,9 +314,34 @@ void reAdjustAlignment() {
     Store.reCalculateMarkerStr();
 }
 
-void printProfile(Store node, String profilePubkey) {
-  bool onlyUserPostAndLike (Tree t) => t.treeSelectorUserPostAndLike({profilePubkey});
-  node.printStoreTrees(0, DateTime.now().subtract(Duration(hours:gHoursDefaultPrint)), onlyUserPostAndLike);
+Future<void> printProfile(Store node, String profilePubkey) async {
+  // If we have no posts by this user loaded yet, fetch a small slice of their
+  // history on demand (e.g. dormant accounts like Jack Dorsey).
+  bool hasPosts = false;
+  for (final Tree tree in node.allChildEventsMap.values) {
+    final int kind = tree.event.eventData.kind;
+    if ((kind == 1 || kind == 42) && tree.event.eventData.pubkey == profilePubkey) {
+      hasPosts = true;
+      break;
+    }
+  }
+  if (!hasPosts) {
+    relays.beginEosePhase();
+    final String subId = 'profile_${profilePubkey.substring(0, 8)}';
+    final String req = '["REQ",${jsonEncode(subId)},'
+        '{"authors":[${jsonEncode(profilePubkey)}],"kinds":[1,42],"limit":50}]';
+    stdout.writeln('Fetching recent posts for ${getAuthorName(profilePubkey, addRemoveTick: false)}...');
+    sendRequest(gListRelayUrls, req);
+    await waitForEosePhase(const Duration(seconds: 5));
+    final Set<Event> fetched = getRecievedEvents().toSet();
+    clearEvents();
+    if (fetched.isNotEmpty) {
+      node.processIncomingEvent(fetched);
+    }
+  }
+
+  // Show this user's latest 10 threads regardless of age (not gHoursDefaultPrint).
+  node.printLatestThreadsByUser(profilePubkey, gMaxProfileThreadsPrinted);
 
   String npubPubkey = bech32Encode("npub", profilePubkey);
 
@@ -447,7 +473,70 @@ void printProfile(Store node, String profilePubkey) {
   print("Nip 05      : ${verified?"yes. $nip05Id":"no"}");
   print("\nKind 0 was Last Updated on: ${getPrintableDate(dateLastUpdated)}\n");
 
+  final ProfileNetworkInfo info = getProfileNetworkInfo(node, profilePubkey);
+  if (profilePubkey == userPublicKey) {
+    final WotResult wot = computeWot(node);
+    print('You follow ${info.totalMyFollows} accounts '
+        '(${wot.followsWithContactList} with a contact list loaded); '
+        '${wot.totalCandidates} candidate accounts discovered.');
+    print("");
+    printTopFollowedAccounts(node);
+  } else {
+    String yesNo(bool value) =>
+        getStrInColor(value ? 'Y' : 'N', value ? greenColor : redColor);
+    print('In your network: followed by ${info.followedBy} of '
+        '${info.totalMyFollows} of your follows; '
+        'you follow them: ${yesNo(info.iFollowThem)}; '
+        'they follow you: ${yesNo(info.theyFollowMe)}.');
+    print('Follows ${info.theirFollowCount} accounts; '
+        '${info.sharedFollows} of them you also follow; '
+        'last post: ${formatAge(info.lastPostAt)}.');
+    print("");
+  }
+}
+
+/// Prints the top [n] accounts followed by your follows (2nd-degree Web of Trust),
+/// including NIP-05 verification, last post age (kind 1 / 42), and a green Y /
+/// red N column for whether you already follow each account.
+void printTopFollowedAccounts(Store node, [int n = 100]) {
+  final WotResult result = computeWot(node, topN: n);
+  final Set<String> myFollows = getFollows(userPublicKey);
+
+  printCenteredHeadline(' Top $n accounts followed by your follows ');
   print("");
+
+  const int rankW = 5, nameW = 14, scoreW = 11, nipW = 7, ageW = 17, followW = 12;
+  stdout.writeln('${'#'.padRight(rankW)}${'Name'.padRight(nameW)}${'By'.padRight(scoreW)}${'NIP05'.padRight(nipW)}${'Last post'.padRight(ageW)}You follow');
+  stdout.writeln(getNumDashes(rankW + nameW + scoreW + nipW + ageW + followW));
+
+  int followedCount = 0, verifiedCount = 0, postsLoaded = 0;
+  for (int i = 0; i < result.top.length; i++) {
+    final RankedAccount account = result.top[i];
+    final String rawName = getAuthorName(account.pubkey,
+        maxDisplayLen: nameW - 1, pubkeyLenShown: 5);
+    final String name = rawName.length > nameW
+        ? rawName.substring(0, nameW)
+        : rawName.padRight(nameW);
+    final String score = '${account.score}/${myFollows.length}'.padRight(scoreW);
+    final String nip = (account.nip05Verified ? 'Y' : 'N').padRight(nipW);
+    final String age = formatAge(account.lastPostAt).padRight(ageW);
+    // Color only the character; pad after the reset marker so columns stay aligned.
+    final String followCell =
+        '${getStrInColor(account.followedByMe ? 'Y' : 'N', account.followedByMe ? greenColor : redColor)}'
+        '${getNumSpaces(followW - 1)}';
+    stdout.writeln('${(i + 1).toString().padRight(rankW)}$name$score$nip$age$followCell');
+
+    if (account.followedByMe) followedCount++;
+    if (account.nip05Verified) verifiedCount++;
+    if (account.lastPostAt != null) postsLoaded++;
+  }
+
+  final int notFollowed = result.top.length - followedCount;
+  print("");
+  print('Top ${result.top.length} of ${result.totalCandidates} candidate accounts '
+      '(from ${myFollows.length} follows; ${result.followsWithContactList} had a contact list loaded).');
+  print('You follow: $followedCount; You do NOT follow: $notFollowed; '
+      'NIP-05 verified: $verifiedCount; Posts loaded: $postsLoaded.');
 }
 
 void printVerifiedAccounts(Store node) {
@@ -1611,7 +1700,8 @@ Future<void> socialMenuUi(Store node) async {
                              'Follow/Unfollow/Fetch Menu',  // 9
                              'Show user profile',           // 10
                              'Change # of hours printed',   // 11
-                             'E(x)it to main menu'],        // 12
+                             'Top followed accounts (Web of Trust)', // 12
+                             'E(x)it to main menu'],        // 13
                              "Social Network Menu");
       
       switch(option) {
@@ -1776,7 +1866,7 @@ Future<void> socialMenuUi(Store node) async {
                 printWarning("Could not find the user with that id or username.");
               } 
               else {
-                printProfile(node, pubkey.first);
+                await printProfile(node, pubkey.first);
               }
             }
           }
@@ -1802,7 +1892,17 @@ Future<void> socialMenuUi(Store node) async {
           }    
           break;
 
-        case 12:
+        case 12: // top followed accounts (Web of Trust)
+          clearScreen();
+          stdout.write('How many top accounts to show (default 100): ');
+          String? $tempTopN = stdin.readLineSync();
+          int topN = int.tryParse($tempTopN?.trim() ?? '') ?? 100;
+          if( topN < 1) topN = 100;
+          if( topN > 1000) topN = 1000;
+          printTopFollowedAccounts(node, topN);
+          break;
+
+        case 13:
           default:
             socialMenuContinue = false;
         } // end menu switch

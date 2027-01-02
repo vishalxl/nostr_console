@@ -22,6 +22,25 @@ void   printInColor(String s, String commentColor) => stdout.supportsAnsiEscapes
 void   printWarning(String s) => stdout.supportsAnsiEscapes ?stdout.write("$gWarningColor$s$gColorEndMarker\n"):stdout.write("$s\n");
 
 // translate 
+int gNip05Lookups = 0; // count of NIP-05 HTTP verification requests
+const int gMaxConcurrentNip05Lookups = 8;
+final List<void Function()> _nip05Queue = <void Function()>[];
+int _activeNip05Lookups = 0;
+
+void _pumpNip05Queue() {
+  while (_activeNip05Lookups < gMaxConcurrentNip05Lookups &&
+      _nip05Queue.isNotEmpty) {
+    final void Function() task = _nip05Queue.removeAt(0);
+    _activeNip05Lookups++;
+    task();
+  }
+}
+
+void enqueueNip05Lookup(void Function() task) {
+  _nip05Queue.add(task);
+  _pumpNip05Queue();
+}
+
 GoogleTranslator? translator; // initialized in main when argument given
  
 const int gNumTranslateDays = 1;// translate for this number of days
@@ -842,7 +861,7 @@ class EventData {
     }
 
     strToPrint += "$name: ";
-    const int typicalxLen = "|id: 82b5 , 12:04 AM Sep 19".length + 5; // not sure where 5 comes from 
+    const int typicalxLen = "|id: 82b5 , 12:04 AM 30 Dec, '26".length + 5;
     List<dynamic> reactionString = getReactionStr(depth);
     //print("\n|${reactionString[0]}|\n ${  reactionString[1]}\n }");
     String idDateLikes = "    |id: ${maxN(id)}, $strDate ${reactionString[0]}" ;
@@ -1263,7 +1282,10 @@ int processKind0Event(Event e) {
           urlNip05 = "http://$urlNip05";
         }
 
-        fetchNip05Info(urlNip05)
+        gNip05Lookups++;
+        enqueueNip05Lookup(() {
+          fetchNip05Info(urlNip05)
+          .timeout(const Duration(seconds: 5))
           .then((httpResponse) { 
             if( localDebug ) print("-----\nnip future for $urlNip05 returned body ${httpResponse.body}");
 
@@ -1296,8 +1318,13 @@ int processKind0Event(Event e) {
               }
             } catch(ex) {
             }
-          }) 
-          .catchError((e){if( gDebug > 0) print('in fetch nip caught error $e for url $urlNip05');});
+          })
+          .catchError((e){if( gDebug > 0) print('in fetch nip caught error $e for url $urlNip05');})
+          .whenComplete(() {
+            _activeNip05Lookups--;
+            _pumpNip05Queue();
+          });
+        });
       }
     }
   }
@@ -1727,23 +1754,19 @@ String getShaId(String pubkey, String createdAt, String kind, String strTags, St
   return value.toString();
 }
 
-// get printable date from seconds since epoch
+// get printable date from seconds since epoch:
+// "02:21 PM 30 Dec" for the current year, "11:29 PM 5 Aug, '22" for older years.
 String getPrintableDate(int createdAt) {
-  final df1 = DateFormat('hh:mm a');
-  final df2 = DateFormat(DateFormat.ABBR_MONTH_DAY);
-  String strDate = df1.format(DateTime.fromMillisecondsSinceEpoch(createdAt*1000));
-  strDate += " ${df2.format(DateTime.fromMillisecondsSinceEpoch(createdAt*1000))}";
-  return strDate;
+  final DateTime date = DateTime.fromMillisecondsSinceEpoch(createdAt * 1000);
+  final String time = DateFormat('hh:mm a').format(date);
+  final String dayMonth = DateFormat('d MMM').format(date);
+  if (date.year == DateTime.now().year) return '$time $dayMonth';
+  final String twoDigitYear = (date.year % 100).toString().padLeft(2, '0');
+  return "$time $dayMonth, '$twoDigitYear";
 }
 
-// get printable date from seconds since epoch
-String getPrintableDateWithYear(int createdAt) {
-  final df1 = DateFormat('hh:mm a');
-  final df2 = DateFormat(DateFormat.ABBR_MONTH_DAY);
-  String strDate = df1.format(DateTime.fromMillisecondsSinceEpoch(createdAt*1000));
-  strDate += " ${df2.format(DateTime.fromMillisecondsSinceEpoch(createdAt*1000))}";
-  return strDate;
-}
+// Kept for compatibility; uses the same format as getPrintableDate.
+String getPrintableDateWithYear(int createdAt) => getPrintableDate(createdAt);
 
 
 /*
@@ -1935,6 +1958,27 @@ Set<Event> readEventsFromFile(String filename) {
   }
 
   if( gDebug > 0) print("In readEventsFromFile: returning ${events.length} total events");
+  return events;
+}
+
+/// Async equivalent of [readEventsFromFile]: the disk read is awaited, then
+/// lines are parsed best-effort. Avoids the per-line streaming decoder overhead
+/// while keeping file I/O off the main isolate's synchronous path.
+Future<Set<Event>> readEventsFromFileAsync(String filename) async {
+  final Set<Event> events = <Event>{};
+  try {
+    final String contents = await File(filename).readAsString();
+    for (final String line in const LineSplitter().convert(contents)) {
+      try {
+        events.add(Event.fromJson(line, '', true));
+      } catch (_) {
+        // Skip malformed lines, matching readEventsFromFile's best-effort load.
+      }
+    }
+  } on Exception catch (e) {
+    if (gDebug > 0) print('Could not open file. error = $e');
+  }
+  if (gDebug > 0) print('In readEventsFromFileAsync: returning ${events.length} total events');
   return events;
 }
 

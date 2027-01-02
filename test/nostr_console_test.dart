@@ -367,6 +367,20 @@ void main() async {
     expect(store.printLatestThreadsByUser('nobody', 10)[0], 0);
   });
 
+  test('getPrintableDate_omits_current_year_and_shows_past_year', () {
+    final int now = DateTime.now().millisecondsSinceEpoch ~/ 1000;
+    final String current = getPrintableDate(now - 3600);
+    expect(current, matches(RegExp(r'^\d\d:\d\d [AP]M \d{1,2} [A-Z][a-z]{2}$')));
+    expect(current, isNot(contains("'")));
+
+    final DateTime past = DateTime(DateTime.now().year - 1, 12, 30, 14, 21);
+    final String shortYear = ((DateTime.now().year - 1) % 100)
+        .toString()
+        .padLeft(2, '0');
+    expect(getPrintableDate(past.millisecondsSinceEpoch ~/ 1000),
+        "02:21 PM 30 Dec, '$shortYear");
+  });
+
   test('event_equality_and_hashCode_dedup_in_set', () {
     final EventData d1 = EventData(
         'same_id', 'pubkey', 1, 1, 'a', [], [], [], [], {});

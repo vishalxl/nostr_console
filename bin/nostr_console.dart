@@ -8,6 +8,7 @@ import 'package:nostr_console/settings.dart';
 import 'package:nostr_console/utils.dart';
 import 'package:nostr_console/user.dart';
 import 'package:nostr_console/nip_019.dart';
+import 'package:nostr_console/profiler.dart';
 
 import 'package:args/args.dart';
 import 'package:logging/logging.dart';
@@ -56,9 +57,14 @@ Future<void> main(List<String> arguments) async {
                               ..addFlag("debug")
                               ..addFlag(lnQrFlag, abbr:"l", defaultsTo: false)
                               ..addOption(configuredUser, abbr:"u")
-                              ..addOption(startupWaitArg);
+                              ..addOption(startupWaitArg)
+                              ..addFlag("profile", defaultsTo: false);
     try {
       ArgResults argResults = parser.parse(arguments);
+      if (argResults['profile'] as bool) {
+        gProfile = true;
+        profileNote('App start');
+      }
       if( argResults[helpArg]) {
         printUsage();
         return;
@@ -354,11 +360,20 @@ Future<void> main(List<String> arguments) async {
         stdout.write('Reading events from ${whetherDefault}file.......');
 
         // read file events and give the events to relays from where they're picked up later
-        initialEvents = readEventsFromFile(gEventsFilename);
+        initialEvents = await profileAsync('startup.readEventsFromFile',
+            () => readEventsFromFileAsync(gEventsFilename));
 
         // count events
         numFileEvents += initialEvents.length;
         print("read $numFileEvents events from file $gEventsFilename");
+
+        // Seed dedup sets in both isolates so relays don't resend events we
+        // already loaded from the local cache.
+        final Set<String> fileEventIds = <String>{
+          for (final Event e in initialEvents) e.eventData.id,
+        };
+        relays.uniqueIdsRecieved.addAll(fileEventIds);
+        relayIsolate.seedEventIds(fileEventIds);
       }
 
       int limitSelfEvents = 200;
@@ -396,17 +411,19 @@ Future<void> main(List<String> arguments) async {
         }
         
         if( sentRequest) {
-          await waitForEosePhase(Duration(seconds: maxStartupWaitSeconds));
+          await profileAsync('startup.request_eose_wait',
+              () => waitForEosePhase(Duration(seconds: maxStartupWaitSeconds)));
         }
         Set<Event> receivedEvents = getRecievedEvents();
         initialEvents.addAll(receivedEvents);
 
         // Create tree from all events read form file
-        Store node = getTree(initialEvents);
+        Store node = profileSync('startup.getTree', () => getTree(initialEvents));
         clearEvents();
         if( gDebug > 0) stdout.write("Total events all kind in created tree: ${node.count()} events\n");
         gStore = node;
         await mainMenuUi(node);
+        profileDump();
         return;
       }
 
@@ -429,7 +446,8 @@ Future<void> main(List<String> arguments) async {
       Set<String> usersFetched = {userPublicKey};
 
       stdout.writeln('Waiting for user posts to come in.....');
-      await waitForEosePhase(Duration(seconds: maxStartupWaitSeconds));
+      await profileAsync('startup.phase1_eose_wait',
+          () => waitForEosePhase(Duration(seconds: maxStartupWaitSeconds)));
       initialEvents.addAll(getRecievedEvents());
       clearEvents();
 
@@ -510,7 +528,8 @@ Future<void> main(List<String> arguments) async {
       print("Requested post history of ${notableUsers.length} well-known accounts");
 
       stdout.writeln('Waiting for feed and profiles to come in..............');
-      await waitForEosePhase(Duration(seconds: maxStartupWaitSeconds));
+      await profileAsync('startup.phase2_eose_wait',
+          () => waitForEosePhase(Duration(seconds: maxStartupWaitSeconds)));
       initialEvents.addAll(getRecievedEvents());
       clearEvents();
       stdout.write("done\n");
@@ -523,9 +542,11 @@ Future<void> main(List<String> arguments) async {
       sendRequest(gListRelayUrls, req);
 
       // Create tree from all events accumulated so far
-      Store node = getTree(initialEvents);
+      Store node = profileSync('startup.getTree', () => getTree(initialEvents));
       gStore = node;
+      profileNote('Startup complete: ${initialEvents.length} events');
       await mainMenuUi(node);
+      profileDump();
     } on FormatException catch (e) {
       print(e.message);
       return;

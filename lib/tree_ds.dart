@@ -8,6 +8,7 @@ import 'package:nostr_console/relays.dart';
 import 'package:nostr_console/utils.dart';
 import 'package:nostr_console/settings.dart';
 import 'package:nostr_console/user.dart';
+import 'package:nostr_console/profiler.dart';
 // for Point 
  
 
@@ -1246,7 +1247,7 @@ class Store {
   /// ********************************************************************************************************************************
   // @method create top level Tree from events. 
   // first create a map. then process each element in the map by adding it to its parent ( if its a child tree)
-  factory Store.fromEvents(Set<Event> events) {
+  factory Store.fromEvents(Set<Event> events) => profileSync('tree.Store.fromEvents', () {
     if( events.isEmpty) {
     List<DirectMessageRoom> temp = [];
 
@@ -1420,7 +1421,7 @@ class Store {
 
     // create Store
     return Store( topLevelTrees, tempChildEventsMap, tempWithoutParent, channels, encryptedChannels, tempDirectRooms, allEncryptedGroupInviteIds);
-  } // end fromEvents()
+  }); // end fromEvents()
 
   bool replaceAndInsertInMap( Event newEvent) {    
     bool insertedInMap = false;
@@ -1452,7 +1453,8 @@ class Store {
    /* @processIncomingEvent inserts the relevant events into the tree and otherwise processes likes, delete events etc.
     *                        returns the id of the ones actually new so that they can be printed as notifications. 
     */
-  Set<String> processIncomingEvent(Set<Event> newEventsToProcess) {
+  Set<String> processIncomingEvent(Set<Event> newEventsToProcess) =>
+      profileSync('tree.processIncomingEvent', () {
     if( gDebug > 0) log.info("In insertEvetnts: allChildEventsMap size = ${allChildEventsMap.length}, called for ${newEventsToProcess.length} NEW events");
 
     bool localDebug = false;
@@ -1687,14 +1689,15 @@ class Store {
     }
     if(gDebug > 0 || localDebug)  print("Returning ${newEventIdsSet.length} new notification-type events, which are ${newEventIdsSet.length < 10 ? newEventIdsSet: " <had more than 10 elements>"} ");
     return newEventIdsSet;
-  } // end processIncomingEvent()
+  }); // end processIncomingEvent()
 
   /// ********************************************************************************************************************************
   /*
    * @printNotifications Add the given events to the Tree, and print the events as notifications
    *                     It should be ensured that these are only kind 1 events
    */
-  List<int> printTreeNotifications(Set<String> newEventIdsSet) {
+  List<int> printTreeNotifications(Set<String> newEventIdsSet) =>
+      profileSync('tree.printTreeNotifications', () {
 
     int countNotificationEvents = 0;
     for( var newEventId in newEventIdsSet) {
@@ -1801,7 +1804,7 @@ class Store {
     }
 
     return ret;
-  }
+  });
 
 // returns list , where first int is total Threads ( or top trees) printed, second is total events printed, and third is notifications printed
   static List<int> printTopPost(Tree topTree, int depth, DateTime newerThan, [int maxToPrint = gMaxEventsInThreadPrinted, bool userRelevant = false]) {
@@ -1828,12 +1831,14 @@ class Store {
    /// ********************************************************************************************************************************
   /* The main print tree function. Calls the treeSelector() for every node and prints it( and its children), only if it returns true. 
    */
-  List<int> printStoreTrees(int depth, DateTime newerThan, fTreeSelector treeSelector, [bool userRelevant = false, int maxToPrint = gMaxEventsInThreadPrinted]) {
+  List<int> printStoreTrees(int depth, DateTime newerThan, fTreeSelector treeSelector, [bool userRelevant = false, int maxToPrint = gMaxEventsInThreadPrinted]) =>
+      profileSync('tree.printStoreTrees', () {
 
     // update this list, because it is internally used by printEvent
     gFollowList = getFollows(userPublicKey);
 
-    topPosts.sort(sortTreeNewestReply); // sorting done only for top most threads. Lower threads aren't sorted so save cpu etc TODO improve top sorting
+    profileSync('tree.printStoreTrees.sort',
+        () => topPosts.sort(sortTreeNewestReply)); // sorting done only for top most threads. Lower threads aren't sorted so save cpu etc TODO improve top sorting
 
     // https://gist.github.com/dsample/79a97f38bf956f37a0f99ace9df367b9
     // bottom half ▄
@@ -1885,7 +1890,7 @@ class Store {
     }
 
     return ret;
-  }
+  });
 
   /// Most recent kind 1 / 42 post timestamp by [pubkey] anywhere in [node],
   /// with cycle protection.
@@ -2363,7 +2368,7 @@ class Store {
   }
 
   // Write the tree's events to file as one event's json per line
-  Future<void> writeEventsToFile(String filename) async {
+  Future<void> writeEventsToFile(String filename) async => profileAsync('tree.writeEventsToFile', () async {
 
     // this variable will be used later; update it if needed
     if( gFollowList.isEmpty) {
@@ -2474,7 +2479,7 @@ class Store {
     }
 
     return;
-  }
+  });
 
   /*
    * @getTagsFromEvent Searches for all events, and creates a json of e-tag type which can be sent with event
@@ -3075,6 +3080,7 @@ Store getTree(Set<Event> events) {
     //events.where((element) => [gSecretMessageKind].contains(element.eventData.kind)).forEach( (event) =>   event.eventData.TranslateAndDecryptGroupInvite( ));;
     events.where((element) => element.eventData.kind == 142).forEach( (event) => event.eventData.translateAndDecrypt14x(node.encryptedGroupInviteIds, node.encryptedChannels, node.allChildEventsMap));
 
+    profileNote('tree.getTree: nip05Lookups=$gNip05Lookups');
     return node;
 }
 

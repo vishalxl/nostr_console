@@ -9,6 +9,7 @@ import 'package:nostr_console/user.dart';
 import 'package:bip340/bip340.dart';
 import 'package:nostr_console/nip_019.dart';
 import 'package:nostr_console/wot.dart';
+import 'package:nostr_console/profiler.dart';
 
 Future<void> processAnyIncomingEvents(Store node, [bool printNotifications = true]) async {
   reAdjustAlignment();
@@ -31,6 +32,7 @@ Future<void> processAnyIncomingEvents(Store node, [bool printNotifications = tru
       }
       pending.removeAll(chunk);
 
+      profileNote('ui.processAnyIncomingEvents: chunk=${chunk.length}, pending=${pending.length}');
       final Set<String> newEventIds = node.processIncomingEvent(chunk);
 
       if (printNotifications) {
@@ -40,10 +42,12 @@ Future<void> processAnyIncomingEvents(Store node, [bool printNotifications = tru
 
         // need to clear because only top 20 events in each thread are printed or cleared with above
         int clearNotifications(Tree t) => t.treeSelector_clearNotifications();
-        node.traverseStoreTrees(clearNotifications);
+        profileSync('ui.clearNotifications',
+            () => node.traverseStoreTrees(clearNotifications));
 
         // print direct room notifications if any, and print summary of all notifications printed
-        directRoomNotifications(node, numPrinted1[0], numPrinted1[2]);
+        profileSync('ui.directRoomNotifications',
+            () => directRoomNotifications(node, numPrinted1[0], numPrinted1[2]));
       }
     }).timeout(const Duration(seconds: 5), onTimeout: () {
       if (gDebug > 0) print('Info: incoming event processing timed out.');
@@ -314,7 +318,8 @@ void reAdjustAlignment() {
     Store.reCalculateMarkerStr();
 }
 
-Future<void> printProfile(Store node, String profilePubkey) async {
+Future<void> printProfile(Store node, String profilePubkey) async =>
+    profileAsync('ui.printProfile', () async {
   // If we have no posts by this user loaded yet, fetch a small slice of their
   // history on demand (e.g. dormant accounts like Jack Dorsey).
   bool hasPosts = false;
@@ -493,12 +498,13 @@ Future<void> printProfile(Store node, String profilePubkey) async {
         'last post: ${formatAge(info.lastPostAt)}.');
     print("");
   }
-}
+});
 
 /// Prints the top [n] accounts followed by your follows (2nd-degree Web of Trust),
 /// including NIP-05 verification, last post age (kind 1 / 42), and a green Y /
 /// red N column for whether you already follow each account.
-void printTopFollowedAccounts(Store node, [int n = 100]) {
+void printTopFollowedAccounts(Store node, [int n = 100]) =>
+    profileSync('ui.printTopFollowedAccounts', () {
   final WotResult result = computeWot(node, topN: n);
   final Set<String> myFollows = getFollows(userPublicKey);
 
@@ -537,7 +543,7 @@ void printTopFollowedAccounts(Store node, [int n = 100]) {
       '(from ${myFollows.length} follows; ${result.followsWithContactList} had a contact list loaded).');
   print('You follow: $followedCount; You do NOT follow: $notFollowed; '
       'NIP-05 verified: $verifiedCount; Posts loaded: $postsLoaded.');
-}
+});
 
 void printVerifiedAccounts(Store node) {
 
@@ -2025,6 +2031,7 @@ Future<void> mainMenuUi(Store node) async {
           relays.printInfo();
           print("");
           await relays.shutdown();
+          profileDump();
           exit(0);
       } // end menu switch
     } // end while
@@ -2037,6 +2044,7 @@ Future<void> programExit([String message= ""]) async {
     }
   print("In programexit");
     await relays.shutdown();
+    profileDump();
     exit(0);
 }
 

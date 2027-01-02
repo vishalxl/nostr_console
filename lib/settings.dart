@@ -50,7 +50,7 @@ const int gLimitPerSubscription     = 20000;
 const int gDontHighlightEventsOlderThan = 10;
 
 int gDefaultNumWaitSeconds = 5000; // fallback wait (ms) for --request mode
-const int gDefaultStartupEoseWaitSeconds = 6; // max wait for EOSE during startup phases
+const int gDefaultStartupEoseWaitSeconds = 3; // max wait for EOSE during startup phases
 const int gMaxAuthorsInProfileRequest = 100; // smaller batches for kind 0/3 metadata
 const int gProfileRequestLimit = 2000; // per-batch limit for kind 0/3 metadata
 const int gMaxAuthorsInNotableRequest = 20; // small batches for well-known accounts' history
@@ -359,6 +359,7 @@ usage: $exename [OPTIONS]
       -h, --help                    Print help/usage message and exit. 
       -v, --version                 Print version and exit. 
       --startup-wait <secs>        Max seconds to wait for relay EOSE per startup phase (default $gDefaultStartupEoseWaitSeconds).
+      --profile                    Log phase timings and memory to stderr and profile_timings.txt.
 
   UI Options
       -a, --align  <left>           When "left" is given as option to this argument, then the text is aligned to left. By 

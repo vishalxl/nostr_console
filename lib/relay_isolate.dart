@@ -28,6 +28,7 @@ import 'package:web_socket_channel/io.dart';
 /// existing Event.fromJson and merges them into the Store.
 const String kRelayCmdSend = 'send';
 const String kRelayCmdAck = 'ack';
+const String kRelayCmdSeedIds = 'seedIds';
 const String kRelayCmdCloseAll = 'closeAll';
 const String kRelayCmdShutdown = 'shutdown';
 const String kRelayMsgReady = 'ready';
@@ -121,6 +122,16 @@ class RelayIsolate {
       'type': kRelayCmdSend,
       'relayUrl': relayUrl,
       'request': request,
+    });
+  }
+
+  /// Seeds the worker's event-ID dedup set with IDs already loaded from the
+  /// local events file, so relays don't resend events we already have.
+  void seedEventIds(Set<String> ids) {
+    if (ids.isEmpty) return;
+    _sendCommand(<String, dynamic>{
+      'type': kRelayCmdSeedIds,
+      'ids': ids.toList(),
     });
   }
 
@@ -301,6 +312,14 @@ class _RelayWorker {
           _inFlightBatches--;
         }
         _pumpBatches();
+        break;
+      case kRelayCmdSeedIds:
+        final dynamic ids = command['ids'];
+        if (ids is List<dynamic>) {
+          for (final dynamic id in ids) {
+            if (id is String) _seenEventIds.add(id);
+          }
+        }
         break;
       case kRelayCmdCloseAll:
         _closeAll();

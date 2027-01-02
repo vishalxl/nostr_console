@@ -241,7 +241,11 @@ void _onRelayEose(String relayUrl, String subscriptionId) {
 /// [maxWait]. Subscriptions created after beginEosePhase() are tracked too,
 /// so callers can safely start sending before awaiting this function.
 Future<void> waitForEosePhase(Duration maxWait, {Set<String>? relayUrls}) async {
-  final Set<String> targets = relayUrls ?? gListRelayUrls;
+  // Exclude relays that already reported a failed connection from the target set.
+  final Set<String> targets = (relayUrls ?? gListRelayUrls)
+      .where((String url) => relays.relays[url]?.connected ?? true)
+      .toSet();
+  if (targets.isEmpty) return;
   final DateTime deadline = DateTime.now().add(maxWait);
   while (DateTime.now().isBefore(deadline)) {
     final List<String> subs = relays.phaseSubscriptions.toList();
@@ -256,8 +260,8 @@ Future<void> waitForEosePhase(Duration maxWait, {Set<String>? relayUrls}) async 
         if (_eoseReceivedKeys.contains('$url|$sub')) donePairs++;
       }
     }
-    // Allow one flaky relay to fail without holding up startup for the full maxWait.
-    if (donePairs >= (totalPairs * 0.85).ceil()) return;
+    // Don't let a couple of non-EOSE relays hold up startup until maxWait.
+    if (donePairs >= (totalPairs * 0.60).ceil()) return;
     await Future<void>.delayed(const Duration(milliseconds: 100));
   }
 }

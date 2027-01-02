@@ -180,8 +180,14 @@ class EventData {
         }
       }
 
-      // Prefer the immediate reply parent; fall back to root when no reply marker.
-      if (replyId.isNotEmpty) return replyId;
+      // Prefer the immediate reply parent when it is known. If that
+      // intermediate event is missing, fall back to the NIP-10 root so all
+      // branches of the same conversation converge under one root instead of
+      // fragmenting into separate dummy threads.
+      if (replyId.isNotEmpty) {
+        if (allEventsMap.containsKey(replyId) || rootId.isEmpty) return replyId;
+        return rootId;
+      }
       if (rootId.isNotEmpty) return rootId;
 
 

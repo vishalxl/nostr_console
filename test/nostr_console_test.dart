@@ -346,6 +346,42 @@ void main() async {
     expect(post.originalJson, json);
   });
 
+  test('getParent_falls_back_to_root_when_reply_parent_missing', () {
+    final String rootId = '1' * 64;
+    final String missingReplyId = '2' * 64;
+    final Map<String, Tree> map = <String, Tree>{
+      rootId: Tree.withoutStore(
+          Event('EVENT', rootId,
+              EventData(rootId, 'pk', 1, 1, 'root', [], [], [], [], {}),
+              <String>[''], ''), <Tree>[]),
+    };
+    final EventData child = EventData('c', 'pk', 3, 1, 'child',
+        <List<String>>[<String>[rootId, '', 'root'], <String>[missingReplyId, '', 'reply']],
+        <String>[], <Contact>[],
+        <List<String>>[<String>['e', rootId, '', 'root'], <String>['e', missingReplyId, '', 'reply']],
+        <String>{});
+    expect(child.getParent(map), rootId);
+  });
+
+  test('fromEvents_assigns_earliest_child_time_to_each_dummy', () {
+    final String missingA = 'a' * 64;
+    final String missingB = 'b' * 64;
+    final Event first = makeTaggedEvent('c' * 64, 'pk', 500, <List<String>>[]);
+    final Event childA = makeTaggedEvent('d' * 64, 'pk', 1000, <List<String>>[
+      <String>['e', missingA, '', 'root'],
+    ]);
+    final Event childB = makeTaggedEvent('e' * 64, 'pk', 2000, <List<String>>[
+      <String>['e', missingB, '', 'root'],
+    ]);
+    final Store store = Store.fromEvents(<Event>{first, childA, childB});
+    final Tree dummyA = store.topPosts.firstWhere(
+        (Tree t) => t.event.eventData.id == missingA);
+    final Tree dummyB = store.topPosts.firstWhere(
+        (Tree t) => t.event.eventData.id == missingB);
+    expect(dummyA.event.eventData.createdAt, 1000);
+    expect(dummyB.event.eventData.createdAt, 2000);
+  });
+
   test('printLatestThreadsByUser shows latest 10 threads regardless of age', () {
     Tree makePost(String pubkey, int createdAt) {
       final EventData data = EventData(
@@ -699,8 +735,8 @@ void main() async {
     Set<Event> newEvents4 = {exampleEvent4};
     node.processIncomingEvent(newEvents4);
 
-    expect(node.topPosts.length, 2);
-    expect ( node.topPosts[0].children.length, 1);
+    expect(node.topPosts.length, 1); // event3 + event4 converge under one root
+    expect ( node.topPosts[0].children.length, 2);
     node.printStoreTrees(0, DateTime.now().subtract(Duration(days:2000)), selectorTrees_all); // will test for ~1000 days
     print("node.count() = ${node.count()}");
 
@@ -709,8 +745,8 @@ void main() async {
     Set<Event> newEvents1 = { exampleEvent1 };
     node.processIncomingEvent(newEvents1);
 
-    expect(node.topPosts.length, 2);
-    expect ( node.topPosts[0].children.length, 1);
+    expect(node.topPosts.length, 1); // real root replaces the dummy
+    expect ( node.topPosts[0].children.length, 2);
     node.printStoreTrees(0, DateTime.now().subtract(Duration(days:2000)), selectorTrees_all); // will test for ~1000 days
     print("node.count() = ${node.count()}");
 

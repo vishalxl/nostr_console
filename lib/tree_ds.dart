@@ -1220,6 +1220,29 @@ class Store {
       return numMessagesDecrypted;
   }
  
+  /// When a previously missing intermediate event arrives, move any nodes that
+  /// had fallen back to its root (or sat as top posts) under this real parent.
+  void reparentChildrenTo(Tree newTree) {
+    final String id = newTree.event.eventData.id;
+    final String parentId = newTree.event.eventData.getParent(allChildEventsMap);
+    final Tree? parent = parentId.isEmpty ? null : allChildEventsMap[parentId];
+    final List<Tree> sourceChildren = parent?.children ?? topPosts;
+    final List<Tree> toMove = <Tree>[];
+    for (final Tree candidate in sourceChildren) {
+      if (identical(candidate, newTree)) continue;
+      if (candidate.event.eventData.getParent(allChildEventsMap) == id) {
+        toMove.add(candidate);
+      }
+    }
+    if (toMove.isEmpty) return;
+    sourceChildren.removeWhere((Tree c) => toMove.contains(c));
+    for (final Tree child in toMove) {
+      _attachChildOnce(newTree, child, allChildEventsMap);
+    }
+    newTree.invalidateRecentTimeCache();
+    parent?.invalidateRecentTimeCache();
+  }
+
   /// Attaches [child] under [parent] unless it is already present or would
   /// create a cycle (walking parent chains via [allEventsMap]).
   static void _attachChildOnce(
@@ -1342,12 +1365,21 @@ class Store {
         missingParents.add(parentId);
       }
     }
-    final int dummyCreatedAt = realKind1.isNotEmpty
-        ? realKind1.first.event.eventData.createdAt
-        : 0;
+    // Give each placeholder the earliest timestamp of its own children rather
+    // than a shared batch timestamp, so unrelated missing roots don't look like
+    // duplicates of a single event.
+    final Map<String, int> earliestChildByParent = <String, int>{};
+    for (final Tree tree in realKind1) {
+      final String pid = tree.event.eventData.getParent(tempChildEventsMap);
+      if (pid.isEmpty || !missingParents.contains(pid)) continue;
+      final int childTime = tree.event.eventData.createdAt;
+      final int? prev = earliestChildByParent[pid];
+      if (prev == null || childTime < prev) earliestChildByParent[pid] = childTime;
+    }
     for (final String parentId in missingParents) {
       final Event dummy = Event('', '', EventData(parentId, gDummyAccountPubkey,
-          dummyCreatedAt, 1, 'Missing event (not yet found on any relay)',
+          earliestChildByParent[parentId] ?? 0, 1,
+          'Missing event (not yet found on any relay)',
           [], [], [], [[]], {}), [''], '[json]');
       tempChildEventsMap[parentId] = Tree.withoutStore(dummy, <Tree>[]);
       eventIdsToFetch.add(parentId);
@@ -1434,6 +1466,7 @@ class Store {
         tree.event = newEvent;
         allChildEventsMap[tree.event.eventData.id] = tree;
         tree.invalidateRecentTimeCache();
+        if (newEvent.eventData.kind == 1) reparentChildrenTo(tree);
         insertedInMap = true;
         if(false) print("    In replaceAndInsertInMap: replaced old ${tree.event.eventData.id}");
         break;
@@ -1533,7 +1566,9 @@ class Store {
         // if not replaced, then add it as a new event
         if( gDebug >= 0 && newEvent.eventData.id == gCheckEventId) log.info("In processIncoming: Added new event of id: ${newEvent.eventData.id}");
         if(localDebug) print("    adding to allChildEventsMap ${newEvent.eventData.id}");
-        allChildEventsMap[newEvent.eventData.id] = Tree(newEvent, [], this);
+        final Tree newTree = Tree(newEvent, [], this);
+        allChildEventsMap[newEvent.eventData.id] = newTree;
+        if (newEvent.eventData.kind == 1) reparentChildrenTo(newTree);
       } else {
         if(localDebug) print("    inserted in replaceAndInsertInMap as allChildEventsMap ${newEvent.eventData.id}");
       }

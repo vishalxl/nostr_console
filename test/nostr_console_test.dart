@@ -346,21 +346,30 @@ void main() async {
     expect(post.originalJson, json);
   });
 
-  test('getParent_falls_back_to_root_when_reply_parent_missing', () {
-    final String rootId = '1' * 64;
-    final String missingReplyId = '2' * 64;
-    final Map<String, Tree> map = <String, Tree>{
-      rootId: Tree.withoutStore(
-          Event('EVENT', rootId,
-              EventData(rootId, 'pk', 1, 1, 'root', [], [], [], [], {}),
-              <String>[''], ''), <Tree>[]),
-    };
-    final EventData child = EventData('c', 'pk', 3, 1, 'child',
-        <List<String>>[<String>[rootId, '', 'root'], <String>[missingReplyId, '', 'reply']],
-        <String>[], <Contact>[],
-        <List<String>>[<String>['e', rootId, '', 'root'], <String>['e', missingReplyId, '', 'reply']],
-        <String>{});
-    expect(child.getParent(map), rootId);
+  test('chained_dummies_keep_missing_parents_visible_in_one_thread', () {
+    final String root = '1' * 64;
+    final String missingA = '2' * 64;
+    final String missingB = '3' * 64;
+    final Event tekne1 = Event.fromJson(
+        '["EVENT","s",{"id":"${'a' * 64}","pubkey":"${'9' * 64}","created_at":100,'
+        '"kind":1,"tags":[["e","$root","","root"],["e","$missingA","","reply"]],'
+        '"content":"reply 1","sig":"x"}]', '');
+    final Event tekne2 = Event.fromJson(
+        '["EVENT","s",{"id":"${'b' * 64}","pubkey":"${'9' * 64}","created_at":200,'
+        '"kind":1,"tags":[["e","$root","","root"],["e","$missingB","","reply"]],'
+        '"content":"reply 2","sig":"x"}]', '');
+    expect(tekne1.eventData.getRootId(), root);
+
+    final Store store = Store.fromEvents(<Event>{tekne1, tekne2});
+    expect(store.topPosts.length, 1); // one unified thread under the root
+    final Tree rootDummy = store.topPosts.first;
+    expect(rootDummy.event.eventData.id, root);
+    expect(rootDummy.children.length, 2); // both missing immediate parents kept
+    expect(rootDummy.children.map((Tree t) => t.event.eventData.id).toSet(),
+        <String>{missingA, missingB});
+    expect(rootDummy.children.every(
+        (Tree t) => t.event.eventData.pubkey == gDummyAccountPubkey), isTrue);
+    expect(rootDummy.children.every((Tree t) => t.children.length == 1), isTrue);
   });
 
   test('fromEvents_assigns_earliest_child_time_to_each_dummy', () {
@@ -724,8 +733,8 @@ void main() async {
 
     Store node = Store.fromEvents(setEvent3);
     expect(node.topPosts.length, 1);
-    expect ( node.topPosts[0].children.length, 1);
-    expect ( node.topPosts[0].children[0].children.length, 0);
+    expect ( node.topPosts[0].children.length, 1); // missing immediate parent chained under root
+    expect ( node.topPosts[0].children[0].children.length, 1); // event3 under its missing parent
 
     print(" createNodeTree_unordered_2212 : added only one, only one should get printed:");
     node.printStoreTrees(0, DateTime.now().subtract(Duration(days:2000)), selectorTrees_all); // will test for ~1000 days

@@ -1220,6 +1220,40 @@ class Store {
       return numMessagesDecrypted;
   }
  
+  /// Returns an existing placeholder for [parentId] or creates one (registered
+  /// in allChildEventsMap and topPosts).
+  Tree _getOrCreateDummyParent(
+      String parentId, int createdAt, Set<String> dummyEventIds) {
+    final Tree? existing = allChildEventsMap[parentId];
+    if (existing != null &&
+        existing.event.eventData.pubkey == gDummyAccountPubkey) {
+      return existing;
+    }
+    final Event dummy = Event('', '', EventData(parentId, gDummyAccountPubkey,
+        createdAt, 1, 'Missing event (not yet found on any relay)',
+        [], [], [], [[]], {}), [''], '[json]');
+    final Tree dummyTree = Tree.withoutStore(dummy, <Tree>[]);
+    allChildEventsMap[parentId] = dummyTree;
+    topPosts.add(dummyTree);
+    if (parentId.length == 64) dummyEventIds.add(parentId);
+    return dummyTree;
+  }
+
+  /// Chains a missing immediate parent under its NIP-10 root so branches of the
+  /// same conversation stay in one tree while the placeholder remains visible.
+  void _chainDummyToRoot(
+      Tree dummy, String rootId, Set<String> dummyEventIds) {
+    if (rootId.isEmpty || rootId == dummy.event.eventData.id) return;
+    Tree? rootTree = allChildEventsMap[rootId];
+    if (rootTree == null && rootId.length == 64) {
+      rootTree = _getOrCreateDummyParent(
+          rootId, dummy.event.eventData.createdAt, dummyEventIds);
+    }
+    if (rootTree == null) return;
+    _attachChildOnce(rootTree, dummy, allChildEventsMap);
+    topPosts.removeWhere((Tree t) => identical(t, dummy));
+  }
+
   /// When a previously missing intermediate event arrives, move any nodes that
   /// had fallen back to its root (or sat as top posts) under this real parent.
   void reparentChildrenTo(Tree newTree) {
@@ -1355,26 +1389,41 @@ class Store {
     // duplicate dummy+real top nodes and never leaves a real parent unlinked.
     final List<Tree> realKind1 = <Tree>[];
     final Set<String> missingParents = <String>{};
+    final Map<String, int> earliestChildByParent = <String, int>{};
+    final Map<String, String> rootForMissingParent = <String, String>{};
     for (final Tree tree in tempChildEventsMap.values) {
       if (tree.event.eventData.kind != 1) continue;
       realKind1.add(tree);
-      final String parentId = tree.event.eventData.getParent(tempChildEventsMap);
-      if (parentId.isNotEmpty &&
-          parentId.length == 64 &&
-          !tempChildEventsMap.containsKey(parentId)) {
-        missingParents.add(parentId);
+      final EventData ed = tree.event.eventData;
+      for (final String candidate in <String>[
+        ed.getParent(tempChildEventsMap),
+        ed.getRootId(),
+      ]) {
+        if (candidate.isNotEmpty &&
+            candidate.length == 64 &&
+            !tempChildEventsMap.containsKey(candidate)) {
+          missingParents.add(candidate);
+        }
       }
     }
     // Give each placeholder the earliest timestamp of its own children rather
-    // than a shared batch timestamp, so unrelated missing roots don't look like
-    // duplicates of a single event.
-    final Map<String, int> earliestChildByParent = <String, int>{};
+    // than a shared batch timestamp, and remember the NIP-10 root that chains
+    // missing immediate parents into one thread.
     for (final Tree tree in realKind1) {
-      final String pid = tree.event.eventData.getParent(tempChildEventsMap);
-      if (pid.isEmpty || !missingParents.contains(pid)) continue;
-      final int childTime = tree.event.eventData.createdAt;
-      final int? prev = earliestChildByParent[pid];
-      if (prev == null || childTime < prev) earliestChildByParent[pid] = childTime;
+      final EventData ed = tree.event.eventData;
+      final String rootId = ed.getRootId();
+      for (final String pid in <String>[
+        ed.getParent(tempChildEventsMap),
+        rootId,
+      ]) {
+        if (pid.isEmpty || !missingParents.contains(pid)) continue;
+        final int childTime = ed.createdAt;
+        final int? prev = earliestChildByParent[pid];
+        if (prev == null || childTime < prev) earliestChildByParent[pid] = childTime;
+        if (rootId.isNotEmpty && rootId != pid) {
+          rootForMissingParent[pid] = rootId;
+        }
+      }
     }
     for (final String parentId in missingParents) {
       final Event dummy = Event('', '', EventData(parentId, gDummyAccountPubkey,
@@ -1383,6 +1432,17 @@ class Store {
           [], [], [], [[]], {}), [''], '[json]');
       tempChildEventsMap[parentId] = Tree.withoutStore(dummy, <Tree>[]);
       eventIdsToFetch.add(parentId);
+    }
+    // Chain missing immediate parent dummies under their NIP-10 root node.
+    final Set<String> chainedDummies = <String>{};
+    for (final String pid in missingParents) {
+      final String rootId = rootForMissingParent[pid] ?? '';
+      if (rootId.isEmpty || rootId == pid) continue;
+      final Tree? parent = tempChildEventsMap[rootId];
+      final Tree? dummy = tempChildEventsMap[pid];
+      if (parent == null || dummy == null) continue;
+      _attachChildOnce(parent, dummy, tempChildEventsMap);
+      chainedDummies.add(pid);
     }
 
     realKind1.sort((Tree a, Tree b) =>
@@ -1433,11 +1493,12 @@ class Store {
       }
     });
 
-    // Add the dummy placeholder trees as top-level nodes (real top-level posts
-    // were already added in pass 2).
+    // Add unchained root dummy placeholders as top-level nodes (real top-level
+    // posts and chained dummies are already in the tree).
     for (final Tree tree in tempChildEventsMap.values) {
       if (tree.event.eventData.kind == 1 &&
           tree.event.eventData.pubkey == gDummyAccountPubkey &&
+          !chainedDummies.contains(tree.event.eventData.id) &&
           !topLevelTrees.any((Tree t) => identical(t, tree))) {
         topLevelTrees.add(tree);
       }
@@ -1458,19 +1519,18 @@ class Store {
   bool replaceAndInsertInMap( Event newEvent) {    
     bool insertedInMap = false;
 
-    for(int i = 0; i < topPosts.length; i++) {
-      Tree tree = topPosts[i];
-      if( tree.event.eventData.id == newEvent.eventData.id && tree.event.eventData.pubkey == gDummyAccountPubkey) {
-        // its a replacement. 
-        if( gDebug >= 0 && newEvent.eventData.id == gCheckEventId) log.info("In processIncoming: Replaced old dummy event of id: ${newEvent.eventData.id}");
-        tree.event = newEvent;
-        allChildEventsMap[tree.event.eventData.id] = tree;
-        tree.invalidateRecentTimeCache();
-        if (newEvent.eventData.kind == 1) reparentChildrenTo(tree);
-        insertedInMap = true;
-        if(false) print("    In replaceAndInsertInMap: replaced old ${tree.event.eventData.id}");
-        break;
+    // Look up the dummy in allChildEventsMap (not just topPosts): missing
+    // intermediate parents may be chained under a root dummy.
+    final Tree? tree = allChildEventsMap[newEvent.eventData.id];
+    if (tree != null && tree.event.eventData.pubkey == gDummyAccountPubkey) {
+      if (gDebug >= 0 && newEvent.eventData.id == gCheckEventId) {
+        log.info("In processIncoming: Replaced old dummy event of id: ${newEvent.eventData.id}");
       }
+      tree.event = newEvent;
+      allChildEventsMap[newEvent.eventData.id] = tree;
+      tree.invalidateRecentTimeCache();
+      if (newEvent.eventData.kind == 1) reparentChildrenTo(tree);
+      insertedInMap = true;
     }
 
     return insertedInMap;
@@ -1619,30 +1679,11 @@ class Store {
                   topPosts.removeWhere((tree) => tree.event.eventData.id == newTree.event.eventData.id);
                 } else {
                   if(localDebug) print("    Parent not found. Creating/reusing dummy for parent $parentId.");
-                  // Reuse an existing dummy top node for this parentId instead of
-                  // creating a new fragmented thread for every child.
-                  Tree? dummyTopNode;
-                  for (final Tree t in topPosts) {
-                    if (t.event.eventData.id == parentId &&
-                        t.event.eventData.pubkey == gDummyAccountPubkey) {
-                      dummyTopNode = t;
-                      break;
-                    }
-                  }
-                  if (dummyTopNode == null &&
-                      allChildEventsMap[parentId]?.event.eventData.pubkey == gDummyAccountPubkey) {
-                    dummyTopNode = allChildEventsMap[parentId];
-                  }
-                  if (dummyTopNode == null) {
-                    final Event dummy = Event('', '', EventData(parentId, gDummyAccountPubkey,
-                        newTree.event.eventData.createdAt, 1, 'Missing event (not yet found on any relay)',
-                        [], [], [], [[]], {}), [''], '[json]');
-                    dummyTopNode = Tree.withoutStore(dummy, <Tree>[]);
-                    topPosts.add(dummyTopNode);
-                    allChildEventsMap[parentId] = dummyTopNode;
-                    if (parentId.length == 64) dummyEventIds.add(parentId);
-                  }
+                  final Tree dummyTopNode = _getOrCreateDummyParent(
+                      parentId, newTree.event.eventData.createdAt, dummyEventIds);
                   _attachChildOnce(dummyTopNode, newTree, allChildEventsMap);
+                  _chainDummyToRoot(dummyTopNode, newTree.event.eventData.getRootId(),
+                      dummyEventIds);
                   topPosts.removeWhere((tree) => tree.event.eventData.id == newTree.event.eventData.id);
                 }
             }

@@ -180,14 +180,9 @@ class EventData {
         }
       }
 
-      // Prefer the immediate reply parent when it is known. If that
-      // intermediate event is missing, fall back to the NIP-10 root so all
-      // branches of the same conversation converge under one root instead of
-      // fragmenting into separate dummy threads.
-      if (replyId.isNotEmpty) {
-        if (allEventsMap.containsKey(replyId) || rootId.isEmpty) return replyId;
-        return rootId;
-      }
+      // Prefer the immediate reply parent; keep its placeholder visible if it
+      // is missing (dummies are chained under rootId by Store).
+      if (replyId.isNotEmpty) return replyId;
       if (rootId.isNotEmpty) return rootId;
 
 
@@ -220,6 +215,21 @@ class EventData {
 
     }
     return "";
+  }
+
+  /// Returns the NIP-10 root event ID from e tags, or '' if absent.
+  String getRootId() {
+    for (final List<String> tag in eTags) {
+      if (tag.isEmpty) continue;
+      String marker = '';
+      if (tag.length >= 3) {
+        marker = tag[2].toLowerCase();
+      } else if (tag.length == 2 && tag[1].toLowerCase() == 'root') {
+        marker = 'root';
+      }
+      if (marker == 'root' && tag[0] != id) return tag[0];
+    }
+    return '';
   }
 
   List<String>? getTTags() {
